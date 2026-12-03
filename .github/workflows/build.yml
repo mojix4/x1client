@@ -1,0 +1,63 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      # Optional: a stable signing key, so new versions install over old ones.
+      # Secrets: XO_KEYSTORE_B64 (base64 of the .jks), XO_KEYSTORE_PASSWORD, XO_KEY_ALIAS, XO_KEY_PASSWORD
+      - name: Signing key
+        env:
+          KS: ${{ secrets.XO_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KS" ]; then
+            echo "$KS" | base64 -d > "$RUNNER_TEMP/xo.jks"
+            echo "XO_KEYSTORE=$RUNNER_TEMP/xo.jks" >> "$GITHUB_ENV"
+          fi
+
+      # Xray-core (libv2ray.aar, ~62 MB) is not in git: fetch the pinned release, checked by sha256
+      - name: Xray library
+        run: bash scripts/get-libv2ray.sh
+
+      - name: Build
+        env:
+          XO_KEYSTORE_PASSWORD: ${{ secrets.XO_KEYSTORE_PASSWORD }}
+          XO_KEY_ALIAS: ${{ secrets.XO_KEY_ALIAS }}
+          XO_KEY_PASSWORD: ${{ secrets.XO_KEY_PASSWORD }}
+        run: |
+          gradle --no-daemon testDebugUnitTest assembleRelease
+          mkdir -p out
+          V="${GITHUB_REF_NAME//\//-}"
+          cp app/build/outputs/apk/release/app-release.apk "out/X1-$V.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: X1-apk
+          path: out/*.apk
+
+      - name: Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*.apk
