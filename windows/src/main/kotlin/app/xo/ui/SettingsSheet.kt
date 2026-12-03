@@ -1,0 +1,128 @@
+package app.xo.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import app.xo.win.Paths
+import app.xo.win.Version
+import app.xo.win.XrayWin
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/** Settings, opened from the gear in the top bar: a sheet that slides up from the bottom, as on Android. */
+@Composable
+fun SettingsSheet(vm: Vm, onClose: () -> Unit) {
+    var core by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) { core = withContext(Dispatchers.IO) { XrayWin.version() } }
+    val shown = remember { androidx.compose.animation.core.MutableTransitionState(false).apply { targetState = true } }
+    Box(
+        Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.55f))
+            .clickable(remember { MutableInteractionSource() }, indication = null, onClick = onClose),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        AnimatedVisibility(shown, enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
+            Column(
+                Modifier.widthIn(max = 600.dp).fillMaxWidth()
+                    .clip(RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)).background(Xo.Card)
+                    .clickable(remember { MutableInteractionSource() }, indication = null) {}
+                    .verticalScroll(androidx.compose.foundation.rememberScrollState())
+                    .padding(horizontal = 20.dp).padding(top = 10.dp, bottom = 18.dp)
+            ) {
+                // the drag handle of a bottom sheet
+                Box(Modifier.align(Alignment.CenterHorizontally).size(width = 36.dp, height = 4.dp).clip(RoundedCornerShape(50)).background(Xo.Line))
+                Gap(14)
+                Text("تنظیمات", fontWeight = FontWeight.Bold, fontSize = 19.sp, color = Xo.Ink)
+                Gap(16)
+                Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Xo.Card2)
+                        .border(1.dp, if (vm.iranDirect) Xo.Teal.copy(alpha = 0.45f) else Xo.Line, RoundedCornerShape(20.dp))
+                        .padding(start = 16.dp, end = 10.dp, top = 12.dp, bottom = 14.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("سایت‌های ایرانی بدون VPN", color = Xo.Ink, fontWeight = FontWeight.Medium, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                        Spacer(Modifier.width(8.dp))
+                        Switch(vm.iranDirect, { vm.changeIranDirect(it) }, colors = switchColors(Xo.Teal))
+                    }
+                    Gap(4)
+                    Text(
+                        if (vm.iranDirect)
+                            "روشن: سایت‌ها و آی‌پی‌های ایران (.ir، geosite:category-ir، geoip:ir) و شبکه‌ی داخلی مستقیم باز می‌شوند؛ بقیه از VPN. بانک‌ها و سایت‌های دولتی که با آی‌پی خارج باز نمی‌شوند هم کار می‌کنند و حجم سرور کمتر مصرف می‌شود."
+                        else "خاموش: همه چیز جز شبکه‌ی داخلی از VPN می‌رود.",
+                        color = Xo.Soft, fontSize = 12.sp
+                    )
+                    Gap(4)
+                    Text("فقط روی تب VPN اثر دارد؛ اگر وصل باشید، VPN با تنظیم تازه دوباره وصل می‌شود.", color = Xo.Dim, fontSize = 11.sp)
+                }
+                Gap(10)
+                ToggleCard("کیل‌سوییچ", vm.killSwitch, { vm.changeKillSwitch(it) },
+                    if (vm.killSwitch) "روشن: وقتی VPN وصل است، هیچ برنامه‌ای جز از راه VPN (و شبکه‌ی داخلی) به اینترنت نمی‌رسد؛ موقع جابه‌جایی کانفیگ، اتصال دوباره، قطع شدن ناگهانی Xray، خواب ویندوز و عوض شدن شبکه هم. آی‌پی واقعی هیچ لحظه بیرون نمی‌رود. با خاموش کردن VPN برداشته می‌شود."
+                    else "خاموش: اگر Xray ناگهان بسته شود، تا وقتی دوباره وصل شود ترافیک از اینترنت خودتان می‌رود.")
+                Gap(10)
+                ToggleCard("بستن QUIC (UDP 443)", vm.blockQuic, { vm.changeBlockQuic(it) },
+                    "روشن: یوتیوب و مرورگرها به جای QUIC از TCP می‌روند که از راه تونل معمولاً خیلی سریع‌تر و پایدارتر است. سایت‌های ایرانی مستقیم اثری نمی‌گیرند.")
+                Gap(12)
+                Text(
+                    "DNS: ویندوز مستقیم از ورودی می‌پرسد (DNS کارت‌های شبکه و یک قانون NRPT) و موقع خاموش کردن یا بستن X1 همه چیز برمی‌گردد؛ اگر X1 ناگهان بسته شود، دفعه‌ی بعد یا با روشن شدن دوباره‌ی ویندوز برمی‌گردد.",
+                    color = Xo.Dim, fontSize = 11.sp
+                )
+                Gap(18)
+                Text(
+                    "X1 ${Version.NAME} · Windows" + (if (core.isNotEmpty()) "  ·  $core" else "") + (if (!vm.admin && Paths.isWindows) "  ·  no admin" else ""),
+                    color = Xo.Dim, fontSize = 11.sp,
+                    style = androidx.compose.ui.text.TextStyle(textDirection = androidx.compose.ui.text.style.TextDirection.Ltr),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+}
+
+/** One setting with a switch and its explanation, like the Iranian-sites card. */
+@Composable
+private fun ToggleCard(title: String, on: Boolean, onChange: (Boolean) -> Unit, desc: String) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Xo.Card2)
+            .border(1.dp, if (on) Xo.Teal.copy(alpha = 0.45f) else Xo.Line, RoundedCornerShape(20.dp))
+            .padding(start = 16.dp, end = 10.dp, top = 10.dp, bottom = 12.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(title, color = Xo.Ink, fontWeight = FontWeight.Medium, fontSize = 15.sp, modifier = Modifier.weight(1f))
+            Spacer(Modifier.width(8.dp))
+            Switch(on, onChange, colors = switchColors(Xo.Teal))
+        }
+        Gap(2)
+        Text(desc, color = Xo.Soft, fontSize = 12.sp)
+    }
+}
