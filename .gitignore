@@ -1,0 +1,15 @@
+.gradle/
+build/
+local.properties
+*.keystore
+*.jks
+.idea/
+*.iml
+# Xray-core library: too big for git (>50 MB); scripts/get-libv2ray.sh downloads it
+app/libs/libv2ray.aar
+.kotlin/
+# Windows build: binaries come from windows/scripts/fetch-bins.* (pinned sha256), not git
+windows/resources/windows/*
+!windows/resources/windows/README.md
+windows/.gradle/
+windows/.kotlin/
