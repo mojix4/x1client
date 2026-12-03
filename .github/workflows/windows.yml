@@ -1,0 +1,71 @@
+name: Build Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["win-v*"]
+    paths: ["windows/**", ".github/workflows/windows.yml"]
+  pull_request:
+    paths: ["windows/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      # xray.exe + wintun.dll + geo files (Xray-core release) and wireguard.exe + wg.exe (WireGuard MSI), pinned by sha256
+      - name: Bundled binaries
+        run: ./windows/scripts/fetch-bins.ps1
+
+      - name: Version
+        id: v
+        run: |
+          $v = "0.1.1"
+          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -match '^win-v(\d+\.\d+\.\d+)$') { $v = $Matches[1] }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Test and package
+        run: gradle -p windows --no-daemon "-Px1.version=${{ steps.v.outputs.version }}" test packageMsi createDistributable
+
+      - name: Collect
+        run: |
+          $v = "${{ steps.v.outputs.version }}"
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item windows/build/compose/binaries/main/msi/*.msi "out/X1-windows-$v.msi"
+          # the app image (X1.exe + its own Java runtime + bundled binaries) is the portable version
+          Compress-Archive -Path windows/build/compose/binaries/main/app/X1 -DestinationPath "out/X1-windows-$v-portable.zip"
+          Get-ChildItem out | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: X1-windows
+          path: out/*
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-reports
+          path: windows/build/reports/tests
+
+      - name: Release (win-v* tags only)
+        if: startsWith(github.ref, 'refs/tags/win-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
