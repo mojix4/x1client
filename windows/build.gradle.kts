@@ -7,7 +7,7 @@ plugins {
 }
 
 // CI passes -Px1.version=<tag without "win-v">; MSI versions must be numeric (x.y.z)
-val x1Version = (findProperty("x1.version") as String?)?.takeIf { it.matches(Regex("""\d+\.\d+\.\d+""")) } ?: "0.1.1"
+val x1Version = (findProperty("x1.version") as String?)?.takeIf { it.matches(Regex("""\d+\.\d+\.\d+""")) } ?: "0.1.2"
 group = "app.xo"
 version = x1Version
 

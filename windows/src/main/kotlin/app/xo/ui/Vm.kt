@@ -42,8 +42,8 @@ import kotlinx.coroutines.withContext
 class Vm(val store: Store, private val scope: CoroutineScope) {
     var dnsBusy by mutableStateOf(false)
     var vpnBusy by mutableStateOf(false)
-    /** 0 DNS, 1 VPN, 2 WireGuard */
-    var tab by mutableIntStateOf(0)
+    /** 0 DNS, 1 VPN, 2 WireGuard. 0.1.2: X1 opens on the VPN tab. */
+    var tab by mutableIntStateOf(1)
     var settingsOpen by mutableStateOf(false)
     /** Settings: Iranian sites skip the VPN (Xray routing). */
     var iranDirect by mutableStateOf(Prefs.app.getBoolean("iran_direct", true))
@@ -59,6 +59,17 @@ class Vm(val store: Store, private val scope: CoroutineScope) {
     val pingTab = HashMap<String, Int>()
     private var snack: SnackbarHostState? = null
     val wg = WgWin
+
+    init {
+        // 0.1.2: Iranian sites learned from the tunnel's DNS answers (Android 0.4.4)
+        XrayWin.learnSink = { answers, ctx ->
+            if (store.state.value.learnIr) {
+                val now = System.currentTimeMillis()
+                val cur = store.state.value.learnedIr
+                if (app.xo.xray.LearnedIr.observe(cur, answers, ctx, now) !== cur) store.editLearned { app.xo.xray.LearnedIr.observe(it, answers, ctx, now) }
+            }
+        }
+    }
 
     /** false when the user said no to UAC: connecting will not work */
     val admin: Boolean = !Paths.isWindows || Elevation.isAdmin
@@ -144,12 +155,46 @@ class Vm(val store: Store, private val scope: CoroutineScope) {
         if (r.configs.isEmpty()) { toast("این ریبون کانفیگی ندارد"); return }
         r.configs.forEach { pings[it.id] = TESTING; pingTab[it.id] = if (vpn) 1 else 0 }
         if (!vpn) {
-            launch { Pinger.many(r.configs.map { Pinger.target(it) }) { id, ms -> pings[id] = ms } }
+            launch { Pinger.many(r.configs.map { Pinger.target(it) }, pingGate) { id, ms -> pings[id] = ms } }
             return
         }
         // each test starts a small xray.exe of its own: a few at a time
-        val gate = Semaphore(3)
-        r.configs.forEach { c -> launch { pings[c.id] = gate.withPermit { pingVpn(c) } } }
+        r.configs.forEach { c -> launch { pings[c.id] = pingGate.withPermit { pingVpn(c) } } }
+    }
+
+    /**
+     * 0.1.2 (Android 0.4.4): one gate for every ping in the app (ping-all, a
+     * tapped chip, the mini bar, WireGuard): at most 3 tests run at once,
+     * whatever started them.
+     */
+    val pingGate = Semaphore(3)
+
+    /** Re-pings one config (a tap on its ping chip); ignored while it is already being tested. */
+    fun pingOne(c: Cfg, vpn: Boolean) {
+        if (pings[c.id] == TESTING) return
+        pings[c.id] = TESTING; pingTab[c.id] = if (vpn) 1 else 0
+        launch {
+            val ms = try {
+                pingGate.withPermit { if (vpn) pingVpn(c) else Pinger.one(Pinger.target(c)) }
+            } catch (e: Throwable) { pings[c.id] = Pinger.FAIL; throw e }
+            pings[c.id] = ms
+        }
+    }
+
+    /** Re-pings one WireGuard tunnel (a tap on its ping chip). */
+    fun pingTunnel(t: WgTun) {
+        if (pings[t.id] == TESTING) return
+        pings[t.id] = TESTING
+        launch {
+            val ms = try { pingGate.withPermit { Pinger.one(wgTarget(t)) } } catch (e: Throwable) { pings[t.id] = Pinger.FAIL; throw e }
+            pings[t.id] = ms
+        }
+    }
+
+    private fun wgTarget(t: WgTun): Pinger.Target {
+        val ep = Links.wgEndpoint(t.conf)
+        val host = if (ep.startsWith("[")) ep.substringAfter('[').substringBefore(']') else ep.substringBeforeLast(':')
+        return Pinger.Target(t.id, host, 0, Pinger.Mode.UDP)
     }
 
     /**
@@ -171,13 +216,7 @@ class Vm(val store: Store, private val scope: CoroutineScope) {
     fun pingTunnels() {
         val ts = store.state.value.tunnels
         ts.forEach { pings[it.id] = TESTING }
-        launch {
-            Pinger.many(ts.map {
-                val ep = Links.wgEndpoint(it.conf)
-                val host = if (ep.startsWith("[")) ep.substringAfter('[').substringBefore(']') else ep.substringBeforeLast(':')
-                Pinger.Target(it.id, host, 0, Pinger.Mode.UDP)
-            }) { id, ms -> pings[id] = ms }
-        }
+        launch { Pinger.many(ts.map { wgTarget(it) }, pingGate) { id, ms -> pings[id] = ms } }
     }
 
     /** Live ping of the connection that is on, and where it comes out. */
@@ -199,7 +238,8 @@ class Vm(val store: Store, private val scope: CoroutineScope) {
     private suspend fun othersOff(keep: Int) = withContext(Dispatchers.IO) {
         if (keep != 2 && wg.status.value.upId.isNotEmpty()) wg.down()
         if (keep != 0 && (DnsMode.status.value.on || DnsMode.status.value.starting)) DnsMode.stop()
-        if (keep != 1 && (XrayWin.status.value.on || XrayWin.status.value.starting)) XrayWin.stop()
+        // also a kill switch still holding after a drop or a crash: WireGuard and DNS need the internet open
+        if (keep != 1 && (XrayWin.status.value.on || XrayWin.status.value.starting || XrayWin.status.value.blocked || app.xo.win.KillSwitch.active)) XrayWin.stop()
     }
 
     fun startDns(tcp: Boolean, auto: Boolean = false) = safe {
@@ -315,9 +355,44 @@ class Vm(val store: Store, private val scope: CoroutineScope) {
         vpnBusy = true
         launch {
             othersOff(1)
-            XrayWin.start(VpnRequest(c.id, "${r.name} · ${c.name}", c.host, out, iranDirect, killSwitch = killSwitch, blockQuic = blockQuic))
+            XrayWin.start(vpnRequest(r.name, c, out))
             vpnBusy = false
         }
+    }
+
+    /** What a VPN start needs from the settings and the Store (0.1.2: overrides, learned sites, every server name). */
+    private fun vpnRequest(ribbon: String, c: Cfg, out: String): VpnRequest {
+        val st = store.state.value
+        val now = System.currentTimeMillis()
+        // expired learned sites go before they are used
+        if (app.xo.xray.LearnedIr.prune(st.learnedIr, now) !== st.learnedIr) store.editLearned { app.xo.xray.LearnedIr.prune(it, now) }
+        val ov = try { XrayConfig.Overrides.of(st.alwaysVpn, st.alwaysDirect) } catch (_: Exception) { XrayConfig.Overrides() }
+        val learnOn = st.learnIr && iranDirect
+        val names = st.ribbons.flatMap { it.configs }.filter { XrayConfig.supported(it.raw) }
+            .mapNotNull { cfg -> try { XrayConfig.serverAddress(XrayConfig.outbound(cfg.raw)) } catch (_: Exception) { null } }
+        return VpnRequest(c.id, "$ribbon · ${c.name}", c.host, out, iranDirect, killSwitch = killSwitch, blockQuic = blockQuic,
+            serverNames = XrayConfig.serverDomains(names), alwaysVpn = st.alwaysVpn, alwaysDirect = st.alwaysDirect,
+            learnIr = learnOn, learned = if (learnOn) app.xo.xray.LearnedIr.forConfig(store.state.value.learnedIr, now, ov) else emptyList())
+    }
+
+    /** Saves the "always VPN" / "always direct" lists; a running VPN reconnects with them. */
+    fun changeOverrides(alwaysVpn: String, alwaysDirect: String) {
+        store.setOverrides(alwaysVpn, alwaysDirect)
+        val xs = XrayWin.status.value
+        if (xs.on || xs.starting) reconnectVpn("استثناها ذخیره شد") else toast("استثناها ذخیره شد")
+    }
+
+    /** Turns learning Iranian sites on/off; a running VPN reconnects. */
+    fun changeLearnIr(on: Boolean) {
+        store.setLearnIr(on)
+        reconnectVpn(if (on) "یادگیری خودکار روشن شد" else "یادگیری خودکار خاموش شد")
+    }
+
+    /** Forgets every learned Iranian site; applied on the next connect (a running VPN reconnects). */
+    fun clearLearned() {
+        store.clearLearned()
+        val xs = XrayWin.status.value
+        if (xs.on || xs.starting) reconnectVpn("سایت‌های یادگرفته پاک شد") else toast("سایت‌های یادگرفته پاک شد")
     }
 
     fun stopVpn() {

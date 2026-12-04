@@ -147,7 +147,7 @@ private fun TunnelCard(vm: Vm, t: WgTun, up: Boolean, busy: Boolean, rx: Long, t
                     Text(t.name, color = Xo.Ink, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(endpoint, color = Xo.Soft, fontSize = 12.sp, maxLines = 1)
                 }
-                if (ping != null) { PingBadge(ping); Spacer(Modifier.width(6.dp)) }
+                PingChip(ping) { vm.pingTunnel(t) }; Spacer(Modifier.width(4.dp))
                 Switch(up, { on -> if (on) vm.startWg(t) else vm.stopWg() }, enabled = !busy, colors = switchColors())
                 Box {
                     Icon(Icons.Filled.MoreVert, "گزینه‌ها", tint = Xo.Soft, modifier = Modifier.clip(CircleShape).clickable { menu = true }.padding(8.dp))

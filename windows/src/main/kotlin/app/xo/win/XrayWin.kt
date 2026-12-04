@@ -1,5 +1,7 @@
 package app.xo.win
 
+import app.xo.xray.GeoIp
+import app.xo.xray.LearnedIr
 import app.xo.xray.XrayConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -12,13 +14,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
-import java.net.InetAddress
-import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.ArrayDeque
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class XrayStatus(
@@ -34,6 +33,8 @@ data class XrayStatus(
     val killSwitch: Boolean = false,
     /** the VPN is down but the kill switch keeps the internet closed (until reconnect or turning it off) */
     val blocked: Boolean = false,
+    /** 0.1.2: the interface Xray's own connections go out of ("" = Xray's auto) */
+    val outIface: String = "",
 )
 
 /** What a VPN start is asked for. */
@@ -41,12 +42,21 @@ data class VpnRequest(
     val cfgId: String,
     val name: String,
     val server: String,
-    /** the proxy outbound JSON, as XrayConfig.outbound made it (server name not yet pinned) */
+    /** the proxy outbound JSON, as XrayConfig.outbound made it (the server name stays a name: Xray resolves it) */
     val outbound: String,
     val iranDirect: Boolean,
     val killSwitch: Boolean = true,
     val blockQuic: Boolean = true,
     val allowLan: Boolean = true,
+    /** every VPN config's server host: Xray's DNS resolves them direct, so a later in-place switch to them works */
+    val serverNames: List<String> = emptyList(),
+    /** «همیشه از VPN» / «همیشه مستقیم», as typed */
+    val alwaysVpn: String = "",
+    val alwaysDirect: String = "",
+    /** learning Iranian sites is on (the DNS log is read) */
+    val learnIr: Boolean = false,
+    /** the learned Iranian sites to give the Iranian resolver (LearnedIr.forConfig) */
+    val learned: List<String> = emptyList(),
 )
 
 /**
@@ -63,12 +73,23 @@ data class VpnRequest(
  *    nothing leaves outside the VPN during the switch;
  *  - [KillSwitch] (setting, on by default) holds WFP filters of X1's own across
  *    restarts, an unexpected Xray exit, sleep and network changes;
- *  - the server name is resolved once and pinned (see XrayConfig.pin);
  *  - a watchdog notices Xray exiting or the server going silent and reconnects
  *    once; [Timeline] records it all for the diagnostics report.
+ *
+ * Since 0.1.2:
+ *  - the server name is NOT resolved by X1 (a fake-IP resolver of another TUN
+ *    would answer 198.18.x and it goes stale): Xray resolves it itself,
+ *    direct, through the outbound network (XrayConfig.full);
+ *  - Xray's sockets are bound to the interface [NetRoutes] picks from the
+ *    routing table (split /1 routes included); the watchdog re-checks it and
+ *    restarts Xray behind the kill switch when the way out changes;
+ *  - X1's routes include 0.0.0.0/1 + 128.0.0.0/1 (and the IPv6 halves) so
+ *    another adapter's split routes cannot take apps past the TUN;
+ *  - Iranian sites by IP, DNS split, override lists and learned Iranian sites
+ *    as in Android 0.4.3/0.4.4.
  */
 object XrayWin {
-    private const val NO_GEO = "فایل‌های geo پیدا نشد؛ فقط دامنه‌های .ir و شبکه‌ی داخلی مستقیم می‌روند"
+    private const val NO_GEO = "فایل‌های geo پیدا نشد؛ فقط شبکه‌ی داخلی (و فهرست «همیشه مستقیم») مستقیم می‌رود"
     private const val NO_WFP = "فیلتر نشت DNS ویندوز (WFP) اضافه نشد؛ VPN بدون آن روشن است"
     const val BLOCKED = "VPN قطع است و کیل‌سوییچ اینترنت را بسته نگه داشته (بدون نشت آی‌پی). دوباره وصل شوید یا VPN را خاموش کنید."
 
@@ -84,12 +105,27 @@ object XrayWin {
     private var health: CoroutineScope? = null
 
     /** What is running now. */
-    private class Session(val req: VpnRequest, val pinned: JSONObject, val ips: List<String>, val socksPort: Int, val apiPort: Int, val geo: Boolean, val wfp: Boolean)
+    private class Session(
+        val req: VpnRequest, val out: JSONObject, val opts: XrayConfig.Options,
+        /** why this outbound interface (for the report) */
+        val ifaceWhy: String,
+        val learnCtx: LearnedIr.Ctx?, val dnsLog: File?,
+    ) {
+        val socksPort get() = opts.socksPort
+        val apiPort get() = opts.apiPort
+        val outIface get() = opts.outIface
+    }
     @Volatile private var session: Session? = null
     /** last automatic reconnect (one per incident: not again within a few minutes) */
     @Volatile private var lastAuto = 0L
-    /** server name -> the IPv4 addresses it had: a reconnect behind the kill switch cannot look names up */
-    private val resolved = ConcurrentHashMap<String, List<String>>()
+    /** interfaces the server went silent through: the next pick prefers another one */
+    @Volatile private var avoid: Set<String> = emptySet()
+    /** the last interface choice and why (for the report) */
+    @Volatile var lastIfaceWhy = ""; private set
+
+    /** 0.1.2: receives DNS answers from Xray's log (the learning of Iranian sites); set by the UI. */
+    @Volatile var learnSink: ((List<LearnedIr.Answer>, LearnedIr.Ctx) -> Unit)? = null
+    private val dnsLogFile get() = File(Paths.data, "xray-dns.log")
 
     val exe: File get() = Paths.binFile("xray.exe")
     fun available() = exe.exists()
@@ -116,8 +152,19 @@ object XrayWin {
     fun mode(running: Boolean, apiPort: Int, cur: VpnRequest?, next: VpnRequest): Mode = when {
         !running || cur == null -> Mode.FRESH
         apiPort > 0 && cur.iranDirect == next.iranDirect && cur.blockQuic == next.blockQuic &&
-            cur.killSwitch == next.killSwitch && cur.allowLan == next.allowLan -> Mode.IN_PLACE
+            cur.killSwitch == next.killSwitch && cur.allowLan == next.allowLan &&
+            cur.alwaysVpn == next.alwaysVpn && cur.alwaysDirect == next.alwaysDirect && cur.learnIr == next.learnIr &&
+            nameCovered(cur, next) -> Mode.IN_PLACE
         else -> Mode.RESTART
+    }
+
+    /** The running config's DNS can resolve [next]'s server (an IP, or a name it was given): else a switch must restart Xray. */
+    fun nameCovered(cur: VpnRequest, next: VpnRequest): Boolean {
+        fun host(r: VpnRequest) = try { XrayConfig.serverAddress(JSONObject(r.outbound)) } catch (_: Exception) { "" }
+        val want = XrayConfig.serverDomains(listOf(host(next)))
+        if (want.isEmpty()) return true
+        val have = XrayConfig.serverDomains(cur.serverNames + host(cur)).toSet()
+        return want.all { it in have }
     }
 
     /** Starts the VPN, or switches the running one to [req]. Returns at once. */
@@ -126,6 +173,8 @@ object XrayWin {
         val s = session
         val running = status.value.on && proc?.isAlive == true && s != null
         val m = mode(running, s?.apiPort ?: 0, s?.req, req)
+        // the internet is held closed now (a drop, or filters a crash left): a failed start keeps it closed
+        val held = status.value.blocked || KillSwitch.active
         status.update {
             if (m == Mode.FRESH) XrayStatus(starting = true, cfgId = req.cfgId, cfgName = req.name, server = req.server, iranDirect = req.iranDirect, killSwitch = KillSwitch.active)
             else it.copy(starting = true, note = "")
@@ -142,33 +191,24 @@ object XrayWin {
                     fullStart(req, my, wasOn = m != Mode.FRESH)
                 } catch (e: Throwable) {
                     Timeline.add("خطا: ${e.message}")
-                    failed(req, "وصل نشد: ${e.message ?: e.javaClass.simpleName}", keepBlocked = m != Mode.FRESH)
+                    failed(req, "وصل نشد: ${e.message ?: e.javaClass.simpleName}", keepBlocked = m != Mode.FRESH || held)
                 }
             }
         }
     }
 
-    /** Server name -> IPv4 addresses (cached for reconnects behind the kill switch). Empty when it cannot be resolved. */
-    private fun resolve(host: String): List<String> {
-        if (host.isEmpty()) return emptyList()
-        if (XrayConfig.isIpLiteral(host)) return listOf(host.trim('[', ']'))
-        val fresh = try { InetAddress.getAllByName(host).filterIsInstance<Inet4Address>().mapNotNull { it.hostAddress }.distinct() } catch (_: Exception) { emptyList() }
-        if (fresh.isNotEmpty()) { resolved[host] = fresh; return fresh }
-        return resolved[host].orEmpty()
-    }
-
-    private fun pinned(req: VpnRequest): Pair<JSONObject, List<String>> {
-        val out = JSONObject(req.outbound)
-        val host = XrayConfig.serverAddress(out)
-        val ips = resolve(host)
-        if (ips.isEmpty()) { Timeline.add("آدرس سرور $host پیدا نشد؛ Xray خودش پیدا می‌کند"); return out to emptyList() }
-        return XrayConfig.pin(out, ips.first()) to ips
-    }
-
-    private fun guard(req: VpnRequest, ips: List<String>): String? {
+    private fun guard(req: VpnRequest): String? {
         if (!req.killSwitch || !Paths.isWindows) { KillSwitch.release(); return null }
-        // Iranian sites go direct from xray.exe, so it may reach any address; otherwise only the server
-        return KillSwitch.engage(exe.absolutePath, ips, strict = !req.iranDirect, lan = req.allowLan)
+        // xray.exe may reach any address through any adapter: the server (resolved by Xray), direct sites, resolvers
+        return KillSwitch.engage(exe.absolutePath, lan = req.allowLan)
+    }
+
+    /** The interface for Xray's sockets now ("" = let Xray pick: no route table was readable). */
+    private fun pickIface(current: String): Pair<NetRoutes.Choice?, NetRoutes.Snapshot?> {
+        val snap = try { NetRoutes.snapshot() } catch (_: Exception) { null }
+        val c = snap?.let { NetRoutes.choose(it, current = current, avoid = avoid) }
+        lastIfaceWhy = c?.why ?: if (snap == null) "route table not readable: Xray's auto" else "no interface routes to the internet: Xray's auto"
+        return c to snap
     }
 
     private fun fullStart(req: VpnRequest, my: Int, wasOn: Boolean) {
@@ -177,14 +217,24 @@ object XrayWin {
         // an NRPT rule / adapter DNS left by the DNS tab would send Windows' queries outside the TUN
         try { if (DnsMode.guard.hasBackup() && !DnsMode.status.value.on) DnsMode.recover() } catch (_: Exception) {}
         Timeline.add((if (wasOn) "اتصال دوباره: " else "وصل: ") + req.name + " · " + req.server)
-        val (out, ips) = pinned(req)
+        val out = JSONObject(req.outbound)
         var note = ""
-        guard(req, ips)?.let { note = "کیل‌سوییچ روشن نشد ($it)؛ فیلترهای خود Xray فقط تا وقتی روشن است جلوی نشت را می‌گیرند" }
+        guard(req)?.let { note = "کیل‌سوییچ روشن نشد ($it)؛ فیلترهای خود Xray فقط تا وقتی روشن است جلوی نشت را می‌گیرند" }
+        // the way out, from the routing table (X1's TUN left out), before the old Xray goes
+        val (choice, _) = pickIface(session?.outIface ?: status.value.outIface)
+        Timeline.add("خروجی: " + lastIfaceWhy)
         killProc()
         var geo = geoReady()
         var wfp = true
+        val ov = try { XrayConfig.Overrides.of(req.alwaysVpn, req.alwaysDirect) } catch (_: Exception) { XrayConfig.Overrides() }
+        val localDns = XrayConfig.localDns(choice?.iface?.dns.orEmpty())
+        // learning: Xray's DNS answers go to a log the app reads (only with the Iranian routing and the geo files)
+        val irSet = if (req.learnIr && req.iranDirect && geo) GeoIp.load(Paths.binFile("geoip.dat"))?.takeIf { it.size > 0 } else null
+        val log = if (irSet != null) dnsLogFile.also { it.delete() } else null
         fun opts(port: Int, api: Int) = XrayConfig.Options(iranDirect = req.iranDirect, socksPort = port, geo = geo, wfp = wfp,
-            killSwitch = req.killSwitch, blockQuic = req.blockQuic, apiPort = api)
+            killSwitch = req.killSwitch, blockQuic = req.blockQuic, apiPort = api, outIface = choice?.alias.orEmpty(),
+            overrides = ov, localDns = localDns, learned = if (geo) req.learned else emptyList(),
+            accessLog = if (geo) log?.absolutePath else null, serverNames = req.serverNames)
         var port = freePort(); var api = freePort()
         var err = launch(XrayConfig.full(out, opts(port, api)), port, my)
         if (err != null && wfp && XrayConfig.isWfpError(err)) {
@@ -198,10 +248,12 @@ object XrayWin {
         if (my != gen) { killProc(); return }
         if (err != null) throw Exception(err)
         if (!geo && req.iranDirect) note = NO_GEO
-        session = Session(req, out, ips, port, api, geo, wfp)
+        val o = opts(port, api)
+        val ctx = if (irSet != null && o.accessLog != null) LearnedIr.Ctx(XrayConfig.REMOTE_DNS.toSet(), localDns.toSet(), irSet, ov) else null
+        session = Session(req, out, o, lastIfaceWhy, ctx, if (ctx != null) log else null)
         status.value = XrayStatus(on = true, cfgId = req.cfgId, cfgName = req.name, server = req.server, socksPort = port,
-            iranDirect = req.iranDirect, note = note, killSwitch = KillSwitch.active)
-        Timeline.add("روشن شد (socks $port، api $api، کیل‌سوییچ ${if (KillSwitch.active) "روشن" else "خاموش"})")
+            iranDirect = req.iranDirect, note = note, killSwitch = KillSwitch.active, outIface = o.outIface)
+        Timeline.add("روشن شد (socks $port، api $api، خروجی ${o.outIface.ifEmpty { "auto" }}، کیل‌سوییچ ${if (KillSwitch.active) "روشن" else "خاموش"})")
         Crash.mark("VPN on: ${req.name}")
         watch()
         startHealth()
@@ -211,11 +263,10 @@ object XrayWin {
     private fun switchInPlace(req: VpnRequest, my: Int): String? {
         val s = session ?: return "no session"
         Timeline.add("جابه‌جایی درجا: ${s.req.name} ← ${req.name}")
-        // resolved through the VPN that is still on
-        val (out, ips) = pinned(req)
-        if (KillSwitch.active) guard(req, (s.ips + ips).distinct())?.let { return "kill switch: $it" }
+        // the server name stays a name: the running Xray's DNS has it among serverNames (mode() checked)
+        val out = JSONObject(req.outbound)
         val newFile = File(Paths.data, "xray-out-new.json").apply { writeText(XrayConfig.outboundFile(out)) }
-        val oldFile = File(Paths.data, "xray-out-old.json").apply { writeText(XrayConfig.outboundFile(s.pinned)) }
+        val oldFile = File(Paths.data, "xray-out-old.json").apply { writeText(XrayConfig.outboundFile(s.out)) }
         try {
             val server = "--server=127.0.0.1:${s.apiPort}"
             val rm = Shell.run(listOf(exe.absolutePath, "api", "rmo", server, XrayConfig.PROXY), 10_000, Paths.bin)
@@ -231,14 +282,13 @@ object XrayWin {
         }
         if (my != gen) return null
         // keep runConfig in step, for the report and the next restart
-        try { runConfig.writeText(XrayConfig.full(out, XrayConfig.Options(iranDirect = req.iranDirect, socksPort = s.socksPort, geo = s.geo, wfp = s.wfp, killSwitch = req.killSwitch, blockQuic = req.blockQuic, apiPort = s.apiPort))) } catch (_: Exception) {}
-        session = Session(req, out, ips, s.socksPort, s.apiPort, s.geo, s.wfp)
-        if (KillSwitch.active) guard(req, ips)
+        try { runConfig.writeText(XrayConfig.full(out, s.opts)) } catch (_: Exception) {}
+        session = Session(req.copy(serverNames = s.req.serverNames, learned = s.req.learned), out, s.opts, s.ifaceWhy, s.learnCtx, s.dnsLog)
         val ms = httpDelay(s.socksPort).takeIf { it > 0 } ?: httpDelay(s.socksPort)
         Timeline.add("جابه‌جا شد به ${req.name} · ${if (ms > 0) "${ms}ms" else "سرور تازه جواب نداد"}")
         status.update {
             it.copy(on = true, starting = false, cfgId = req.cfgId, cfgName = req.name, server = req.server, iranDirect = req.iranDirect,
-                killSwitch = KillSwitch.active, blocked = false,
+                killSwitch = KillSwitch.active, blocked = false, outIface = s.outIface,
                 note = if (ms > 0) "" else "به «${req.name}» رفت ولی این سرور جواب نمی‌دهد")
         }
         Crash.mark("VPN switch: ${req.name}")
@@ -247,8 +297,10 @@ object XrayWin {
 
     private fun failed(req: VpnRequest, why: String, keepBlocked: Boolean) {
         stopHealth()
+        drain()
         killProc()
         session = null
+        try { dnsLogFile.delete() } catch (_: Exception) {}
         val hold = keepBlocked && KillSwitch.active
         if (!hold) KillSwitch.release()
         status.value = XrayStatus(note = if (hold) "$why\n$BLOCKED" else why, iranDirect = req.iranDirect, killSwitch = hold, blocked = hold)
@@ -310,16 +362,17 @@ object XrayWin {
     }
 
     /** One reconnect per incident; a second failure within a few minutes leaves it off (kill switch still holding). */
-    private fun autoReconnect(why: String) {
+    private fun autoReconnect(why: String, counts: Boolean = true) {
         val s = session ?: return
         stopHealth()
         val now = System.currentTimeMillis()
-        if (now - lastAuto < 3 * 60_000) {
+        if (counts && now - lastAuto < 3 * 60_000) {
             Timeline.add("اتصال دوباره‌ی خودکار همین تازگی امتحان شده بود؛ خاموش ماند")
             failed(s.req, why, keepBlocked = true)
             return
         }
-        lastAuto = now
+        if (counts) lastAuto = now
+        drain()
         status.update { it.copy(on = false, starting = true, note = "$why\nدوباره وصل می‌شود…", killSwitch = KillSwitch.active) }
         val my = synchronized(this) { ++gen }
         ops.launch {
@@ -346,15 +399,31 @@ object XrayWin {
             var misses = 0
             var net = NetWatch.signature()
             var last = System.currentTimeMillis()
+            var tick = 0
             while (isActive) {
                 delay(15_000)
+                tick++
                 val now = System.currentTimeMillis()
-                if (now - last > 60_000) Timeline.add("ویندوز از خواب برگشت (${(now - last) / 1000} ثانیه وقفه)")
+                val woke = now - last > 60_000
+                if (woke) Timeline.add("ویندوز از خواب برگشت (${(now - last) / 1000} ثانیه وقفه)")
                 last = now
                 val n = NetWatch.signature()
-                if (n != net && n.isNotEmpty()) { Timeline.add("شبکه عوض شد: $n"); net = n }
+                val changed = n != net && n.isNotEmpty()
+                if (changed) { Timeline.add("شبکه عوض شد: $n"); net = n }
                 val s = session ?: break
+                if (tick % 4 == 0) drain()
                 if (proc?.isAlive != true || status.value.starting) continue
+                // the way out: on a network change, after sleep, and once a minute anyway (another TUN can come and go
+                // without the addresses changing)
+                if (changed || woke || tick % 4 == 0) {
+                    val (c, _) = pickIface(s.outIface)
+                    if (c != null && c.alias != s.outIface) {
+                        Timeline.add("خروجی عوض شد: ${s.outIface.ifEmpty { "auto" }} ← ${c.why}")
+                        killProcQuiet()
+                        autoReconnect("راه خروج اینترنت عوض شد (${c.alias})", counts = false)
+                        break
+                    }
+                }
                 val ms = httpDelay(s.socksPort)
                 if (ms > 0) {
                     if (misses >= 2) Timeline.add("سرور دوباره جواب داد (${ms}ms)")
@@ -367,6 +436,8 @@ object XrayWin {
                     Timeline.add("سرور یک دقیقه جواب نداد")
                     misses = 0
                     if (System.currentTimeMillis() - lastAuto > 3 * 60_000) {
+                        // the next pick prefers another way out, if there is one
+                        if (s.outIface.isNotEmpty()) avoid = setOf(s.outIface)
                         killProcQuiet()
                         autoReconnect("سرور یک دقیقه جواب نداد")
                         break
@@ -384,12 +455,50 @@ object XrayWin {
         val was = status.value
         stopHealth()
         synchronized(opLock) {
+            drain()
             killProc()
             session = null
+            avoid = emptySet()
+            try { dnsLogFile.delete() } catch (_: Exception) {}
             KillSwitch.release()
         }
         if (was.on || was.blocked) Timeline.add("خاموش شد")
         status.value = XrayStatus(note = if (was.on || was.blocked) "" else was.note, iranDirect = was.iranDirect)
+    }
+
+    /**
+     * Reads and empties Xray's DNS log (the learning of Iranian sites, as on
+     * Android 0.4.4), handing the answers to [learnSink]. Xray appends to the
+     * file, so emptying it while Xray runs is safe; if Windows refuses, the
+     * part already read is skipped next time.
+     */
+    @Synchronized private fun drain() {
+        val s = session ?: return
+        val f = s.dnsLog ?: return
+        val ctx = s.learnCtx ?: return
+        val text = try {
+            if (!f.exists() || f.length() <= logOffset) { if (f.length() < logOffset) logOffset = 0; return }
+            java.io.RandomAccessFile(f, "rw").use { r ->
+                r.seek(logOffset)
+                val n = (r.length() - logOffset).coerceAtMost(4L shl 20).toInt()
+                val b = ByteArray(n); r.readFully(b)
+                logOffset = try { r.setLength(0); 0L } catch (_: Exception) { logOffset + n }
+                String(b)
+            }
+        } catch (_: Exception) { return }
+        val answers = text.lineSequence().filter { it.contains(" -> [") }.mapNotNull { LearnedIr.parse(it) }.distinct().toList()
+        if (answers.isNotEmpty()) try { learnSink?.invoke(answers, ctx) } catch (_: Exception) {}
+    }
+    private var logOffset = 0L
+
+    /**
+     * At start: kill switch filters a crashed or killed X1 left in place. The
+     * internet stays closed and the VPN tab shows it, with reconnect and
+     * turn-off-and-open. Blocking (a few seconds when there are some).
+     */
+    fun recoverLeftover() {
+        if (!KillSwitch.leftover()) return
+        status.value = XrayStatus(note = "X1 پیش از این درست بسته نشد.\n$BLOCKED", killSwitch = true, blocked = true)
     }
 
     private fun killProcQuiet() { stopping = true; try { killProc() } finally { stopping = false } }

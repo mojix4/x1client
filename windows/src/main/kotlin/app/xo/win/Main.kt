@@ -32,8 +32,14 @@ import kotlinx.coroutines.launch
  * X1 for Windows.
  *   X1.exe                 the app (asks for admin through UAC when it is not elevated)
  *   X1.exe --restore-dns   no window: puts back a DNS change left by a crash (the boot task runs this)
+ *   X1.exe --unblock       no window: removes kill switch filters left by a crash (0.1.2; a Windows restart does too)
  */
 fun main(args: Array<String>) {
+    if ("--unblock" in args) {
+        // headless: removes kill switch filters a crashed X1 left (a Windows restart removes them too)
+        val ok = try { KillSwitch.release(force = true); !KillSwitch.active } catch (_: Throwable) { false }
+        exitProcess(if (ok) 0 else 1)
+    }
     if (BootTask.ARG in args) {
         // headless: never touches Compose/Skia, so it also runs as SYSTEM before anyone logs in
         val ok = try { DnsMode.recover() } catch (_: Throwable) { false }
@@ -53,6 +59,10 @@ fun main(args: Array<String>) {
         // a crash or power cut left DNS changed or an Xray running: put things back first
         try { DnsMode.recover() } catch (e: Throwable) { Crash.write("recover dns", e) }
         try { XrayWin.cleanupStale() } catch (e: Throwable) { Crash.write("cleanup xray", e) }
+        // 0.1.2: kill switch filters a crash left keep the internet closed: the VPN tab shows it (in the background,
+        // the helper takes a few seconds to start)
+        Thread({ try { XrayWin.recoverLeftover() } catch (e: Throwable) { Crash.write("kill switch leftover", e) } }, "x1-leftover")
+            .apply { isDaemon = true; start() }
     }
     Runtime.getRuntime().addShutdownHook(Thread({
         // closing, logging off, Ctrl+C: DNS goes back and Xray stops (WireGuard is a service and stays, as on Android)

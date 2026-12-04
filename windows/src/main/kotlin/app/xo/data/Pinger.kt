@@ -68,8 +68,8 @@ object Pinger {
     }
 
     /** Pings many, 3 at a time, calling [each] as results arrive. */
-    suspend fun many(items: List<Target>, each: (String, Int) -> Unit) = coroutineScope {
-        val gate = Semaphore(3)
+    /** Pings many, 3 at a time (or through the app's shared [gate]), calling [each] as results arrive. */
+    suspend fun many(items: List<Target>, gate: Semaphore = Semaphore(3), each: (String, Int) -> Unit) = coroutineScope {
         items.map { t -> async { gate.withPermit { each(t.id, one(t)) } } }.awaitAll()
     }
 

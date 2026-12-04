@@ -1,7 +1,7 @@
-# X1 kill switch host: compiles guard.cs, then holds its WFP session while it
-# reads commands from X1, one per line ("SET|...", "OFF", "QUIT"). The filters
-# belong to this process: they go away when X1 closes stdin (or dies) and this
-# script ends.
+# X1 kill switch host: compiles guard.cs, then reads commands from X1, one per
+# line ("SET|...", "OFF", "STATE", "QUIT"). Since 0.1.2 the filters are static
+# WFP objects: they stay when X1 closes stdin, dies or this script ends (no
+# leak after a crash), and go away with "OFF" or a Windows restart.
 param([string]$Source)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8

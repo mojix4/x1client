@@ -344,11 +344,56 @@ object XrayConfig {
 
     // ---------------------------------------------------------------- whole config
 
-    val IR_DOMAINS = listOf("geosite:category-ir", "domain:ir", "regexp:\\.ir$")
+    /**
+     * 0.1.2 (Android 0.4.3): Iranian traffic is picked by destination IP only
+     * (geoip:ir), never by domain suffix: many .ir sites sit behind Cloudflare
+     * or on filtered servers abroad and fail when sent direct. Domains are used
+     * only to pick which resolver answers (so the IP reflects what Iran sees),
+     * never to route.
+     */
     val IR_IPS = listOf("geoip:ir", "geoip:private")
 
-    /** Without geoip.dat/geosite.dat: only rules Xray can match with no files. */
-    val IR_DOMAINS_NOGEO = listOf("domain:ir", "regexp:\\.ir$")
+    /** Names resolved by the Iranian resolver (DNS only, not routing). */
+    val IR_DNS_DOMAINS = listOf("domain:ir", "geosite:category-ir")
+    val IR_DNS_DOMAINS_NOGEO = listOf("domain:ir")
+
+    /** Resolvers for everything else; their queries always go through the tunnel. */
+    val REMOTE_DNS = listOf("1.1.1.1", "8.8.8.8")
+
+    /** Used for Iranian names after (or instead of) the network's own resolver (TCI/ITC). */
+    val IR_FALLBACK_DNS = listOf("217.218.127.127", "217.218.155.155")
+
+    /**
+     * Resolvers for the VPN server's own name, asked DIRECT (outside the
+     * tunnel, which cannot carry its own lookup): the network's resolver first,
+     * then these. Deliberately other addresses than [REMOTE_DNS], so the DNS
+     * log (learning) can tell tunnel answers from direct ones. The last one is
+     * DoH, for networks that tamper with plain DNS to foreign resolvers.
+     */
+    val SERVER_DNS = listOf("8.8.4.4", "https://1.0.0.1/dns-query")
+
+    /** Public resolvers abroad: not "what Iran sees", so never used as the local resolver. */
+    private val FOREIGN_PUBLIC_DNS = setOf(
+        "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112",
+        "208.67.222.222", "208.67.220.220", "94.140.14.14", "94.140.15.15", "4.2.2.4", "4.2.2.2",
+    )
+
+    /** Iran's filtering answers (peyvandha): dropped from the Iranian resolver's replies so the name is asked again through the tunnel. */
+    val IR_SINKHOLE = listOf("10.10.34.0/24")
+
+    /**
+     * Answers no real resolver gives: 198.18.0.0/15 is where fake-IP DNS
+     * (tun2proxy's virtual DNS, Clash/sing-box fake-ip...) hands out addresses
+     * that only mean something inside that program and go stale when it
+     * restarts. Such an answer is dropped and the next resolver is asked.
+     */
+    val FAKE_IP = listOf("198.18.0.0/15")
+
+    /** DNS tags: queries the built-in DNS sends carry these as inboundTag in routing. */
+    const val DNS_TAG_REMOTE = "dns-remote"
+    const val DNS_TAG_IR = "dns-ir"
+    const val DNS_TAG_SERVER = "dns-server"
+
     val PRIVATE_CIDRS = listOf(
         "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
         "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "255.255.255.255/32",
@@ -362,6 +407,106 @@ object XrayConfig {
     fun isGeoError(msg: String?): Boolean {
         val m = msg ?: return false
         return m.contains("geosite") || m.contains("geoip") || m.contains("geodata") || m.contains(".dat")
+    }
+
+    /**
+     * The outbound network's own resolvers (IPv4), filtered to ones that may
+     * answer like Iran does (not loopback, not X1's TUN DNS, not a public
+     * resolver abroad), at most two, then [IR_FALLBACK_DNS]. A virtual resolver
+     * (fake-IP) is kept: its answers are dropped ([FAKE_IP]) and the next one is asked.
+     */
+    fun localDns(candidates: List<String>): List<String> = (candidates.map { it.trim() }
+        .filter { ipv4(it) && !it.startsWith("127.") && !it.startsWith("0.") && it != TUN_DNS && !it.startsWith("172.19.0.") && it !in FOREIGN_PUBLIC_DNS }
+        .distinct().take(2) + IR_FALLBACK_DNS).distinct()
+
+    /** A user list ("همیشه از VPN" / "همیشه مستقیم"), split into Xray domain and ip matchers. */
+    data class UserList(val domains: List<String> = emptyList(), val ips: List<String> = emptyList(), val bad: List<String> = emptyList()) {
+        val isEmpty get() = domains.isEmpty() && ips.isEmpty()
+    }
+
+    /** The two override lists, one entry per line. [alwaysVpn] wins over everything that would go direct. */
+    data class Overrides(val alwaysVpn: UserList = UserList(), val alwaysDirect: UserList = UserList()) {
+        companion object {
+            fun of(alwaysVpn: String, alwaysDirect: String) = Overrides(parseList(alwaysVpn), parseList(alwaysDirect))
+        }
+    }
+
+    private val DOMAIN_PREFIXES = listOf("domain:", "full:", "keyword:", "regexp:", "geosite:")
+    private val LABEL = Regex("^[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?$")
+
+    /**
+     * One entry per line: a domain (its subdomains too; a pasted URL, "*.x" or
+     * ".x" is fine), an IPv4/IPv6 address or CIDR, or a raw Xray matcher
+     * (domain:, full:, keyword:, regexp:, geosite:, geoip:). "#" starts a comment.
+     * (Same as the Android app.)
+     */
+    fun parseList(text: String): UserList {
+        val domains = ArrayList<String>(); val ips = ArrayList<String>(); val bad = ArrayList<String>()
+        for (raw in text.split('\n', '\r')) {
+            val line = raw.substringBefore('#').trim()
+            if (line.isEmpty()) continue
+            val low = line.lowercase()
+            when {
+                low.startsWith("geoip:") -> if (low.length > 6) ips += low else bad += line
+                low.startsWith("regexp:") -> if (line.length > 7 && validRegex(line.substring(7))) domains += "regexp:" + line.substring(7) else bad += line
+                DOMAIN_PREFIXES.any { low.startsWith(it) } -> {
+                    val pfx = DOMAIN_PREFIXES.first { low.startsWith(it) }
+                    val v = low.substring(pfx.length)
+                    val ok = when (pfx) { "domain:", "full:" -> host(v) != null; else -> v.isNotEmpty() }
+                    if (ok) domains += if (pfx == "domain:" || pfx == "full:") pfx + host(v)!! else pfx + v else bad += line
+                }
+                else -> {
+                    val ip = cidr(low)
+                    if (ip != null) { ips += ip; continue }
+                    // an address with a broken prefix ("1.2.3.4/40") is not a URL path
+                    if (!low.contains("://") && cidr(low.substringBefore('/')) != null) { bad += line; continue }
+                    var h = low.substringAfter("://")
+                    h = h.substringBefore('/').substringBefore('?').substringAfterLast('@')
+                    if (h.count { it == ':' } == 1) h = h.substringBefore(':')
+                    h = h.removePrefix("*.").removePrefix(".").trimEnd('.')
+                    val ip2 = cidr(h)
+                    when {
+                        ip2 != null -> ips += ip2
+                        host(h) != null -> domains += "domain:" + host(h)!!
+                        else -> bad += line
+                    }
+                }
+            }
+        }
+        return UserList(domains.distinct(), ips.distinct(), bad)
+    }
+
+    private fun validRegex(r: String) = try { Regex(r); r.isNotEmpty() } catch (_: Exception) { false }
+
+    /** A valid hostname in ASCII (IDN like ایران.ir becomes xn--), or null. */
+    private fun host(h: String): String? {
+        if (h.isEmpty() || h.length > 253) return null
+        val a = try { java.net.IDN.toASCII(h, java.net.IDN.ALLOW_UNASSIGNED).lowercase() } catch (_: Exception) { return null }
+        if (a.isEmpty() || cidr(a) != null) return null
+        return if (a.split('.').all { LABEL.matches(it) }) a else null
+    }
+
+    private fun ipv4(s: String): Boolean {
+        val p = s.split('.')
+        return p.size == 4 && p.all { o -> o.isNotEmpty() && o.length <= 3 && o.all { it.isDigit() } && o.toInt() <= 255 }
+    }
+
+    private fun ipv6(s: String): Boolean {
+        if (!s.contains(':') || s.count { it == ':' } < 2) return false
+        if (!s.all { it.isDigit() || it in 'a'..'f' || it == ':' || it == '.' }) return false
+        if (s.split("::").size > 2) return false
+        return s.split(':').all { it.length <= 4 || ipv4(it) }
+    }
+
+    /** "1.2.3.4", "1.2.3.0/24", "2001:db8::/32" -> as given; anything else -> null. */
+    private fun cidr(s: String): String? {
+        val addr = s.substringBefore('/')
+        val len = if (s.contains('/')) s.substringAfter('/').toIntOrNull() ?: return null else null
+        return when {
+            ipv4(addr) -> if (len == null || len in 0..32) s else null
+            ipv6(addr) -> if (len == null || len in 0..128) s else null
+            else -> null
+        }
     }
 
     /**
@@ -386,6 +531,14 @@ object XrayConfig {
     const val TUN_NET6 = "fdfe:dcba:9876::/126"
     /** The DNS server Windows is given on the TUN: inside the /30, so its queries enter the TUN and go to Xray's DNS. */
     const val TUN_DNS = "172.19.0.2"
+    /**
+     * 0.1.2: the routes Xray puts on the TUN. Besides the default routes, the
+     * two halves of each address space: another adapter that routes only
+     * 0.0.0.0/1 + 128.0.0.0/1 (a phone-tethering TUN, another VPN) would
+     * otherwise win by the longer prefix and take every app past X1. The TUN's
+     * metric is 0, so it wins over such routes of the same length.
+     */
+    val TUN_ROUTES = listOf("0.0.0.0/0", "0.0.0.0/1", "128.0.0.0/1", "::/0", "::/1", "8000::/1")
     /**
      * WFP filters Xray adds while the TUN runs (removed when it stops): no DNS
      * leak past the TUN ("dns" = 53, 853 and Windows' DNS Client service), no
@@ -416,26 +569,81 @@ object XrayConfig {
         val blockQuic: Boolean = false,
         /** Xray's API (HandlerService) on 127.0.0.1:apiPort, for switching the outbound in place; 0 = none */
         val apiPort: Int = 0,
+        /**
+         * 0.1.2: the interface Xray binds its own sockets to (its alias, as
+         * [app.xo.win.NetRoutes] picked it from the routes); "" = Xray's own
+         * "auto", which only looks at 0.0.0.0/0 routes.
+         */
+        val outIface: String = "",
+        /** "همیشه از VPN" / "همیشه مستقیم" */
+        val overrides: Overrides = Overrides(),
+        /** the Iranian resolvers, in order ([localDns]) */
+        val localDns: List<String> = IR_FALLBACK_DNS,
+        /** learned Iranian sites (exact hostnames, see [LearnedIr]) */
+        val learned: List<String> = emptyList(),
+        /** a file for Xray's access + DNS log, which the learning reads; null = none */
+        val accessLog: String? = null,
+        /**
+         * Server names (VPN configs' hosts) Xray may have to resolve itself,
+         * direct: the running server's, and every other config's so a later
+         * in-place switch to them resolves too. IPs are ignored.
+         */
+        val serverNames: List<String> = emptyList(),
     )
 
     fun full(proxy: JSONObject, iranDirect: Boolean, socksPort: Int, mtu: Int = 1500, geo: Boolean = true, wfp: Boolean = true): String =
         full(proxy, Options(iranDirect = iranDirect, socksPort = socksPort, mtu = mtu, geo = geo, wfp = wfp))
 
+    /** The server names a config would resolve on its own (domains only, normalised). */
+    fun serverDomains(names: List<String>): List<String> = names.map { it.trim().trim('[', ']').lowercase().trimEnd('.') }
+        .filter { it.isNotEmpty() && !isIpLiteral(it) && host(it) != null }.map { host(it)!! }.distinct()
+
+    /**
+     * [proxy] with the server name left as is and resolved by Xray's own DNS
+     * (sockopt.domainStrategy), not by Windows: no address is pinned, so a
+     * name whose address changes (or that a fake-IP resolver answered) never
+     * goes stale. Nothing changes for an IP server.
+     */
+    fun resolvedByXray(proxy: JSONObject): JSONObject {
+        val p = JSONObject(proxy.toString())
+        val st = p.optJSONObject("streamSettings") ?: JSONObject().also { p.put("streamSettings", it) }
+        val so = st.optJSONObject("sockopt") ?: JSONObject().also { st.put("sockopt", it) }
+        if (!so.has("domainStrategy")) so.put("domainStrategy", "UseIPv4")
+        return p
+    }
+
     /**
      * The whole Xray config for Windows: a Wintun TUN inbound that takes all
-     * IPv4/IPv6 traffic (autoSystemRoutingTable 0.0.0.0/0 and ::/0; Xray binds
-     * its own sockets to the real interface so they do not loop back), a local
-     * SOCKS inbound (127.0.0.1 only) the app uses for its live ping and exit IP,
-     * DNS port 53 hijacked into Xray's own DNS, and the routing:
-     * iranDirect = Iranian sites (geosite:category-ir, .ir, geoip:ir) and
-     * private ranges go direct; otherwise only private ranges do.
-     * geo = false when geoip.dat/geosite.dat are missing: the geo rules are
-     * dropped (only .ir domains and private CIDRs stay) so the core still starts.
+     * IPv4/IPv6 traffic ([TUN_ROUTES]; Xray binds its own sockets to
+     * [Options.outIface] so they do not loop back), a local SOCKS inbound
+     * (127.0.0.1 only) the app uses for its live ping and exit IP, DNS port 53
+     * hijacked into Xray's own DNS, and the routing (Android 0.4.3/0.4.4 design).
      *
-     * The proxy outbound should already be [pin]ned to an IP: a server name left
-     * in it is looked up by Xray for every new connection through the real
-     * adapter's DNS (Windows' cache is bypassed under the WFP DNS filters),
-     * which on a slow or filtered ISP resolver makes everything crawl or stop.
+     * Routing (first match wins; nothing matched = the first outbound, proxy):
+     *  1. TUN port 53 -> Xray's DNS; the app's own SOCKS -> proxy
+     *  2. Xray's DNS: the server-name resolvers -> direct, the remote resolvers ->
+     *     proxy, the Iranian resolvers -> direct
+     *  3. user "always VPN" (domains, IPs) -> proxy
+     *  4. user "always direct" (domains, IPs) -> direct
+     *  5. [Options.iranDirect]: geoip:ir + geoip:private -> direct; otherwise only private ranges
+     *  6. [Options.blockQuic]: UDP 443 to any (resolved) address -> block. It
+     *     carries an IP condition, so with IPIfNonMatch it only matches in the
+     *     second (resolved) pass, after rule 5 took the Iranian addresses.
+     * There is deliberately no catch-all rule: with IPIfNonMatch Xray only resolves a
+     * sniffed domain (and so only applies geoip:ir to it) when no rule matched in the
+     * first pass, and a "network: tcp,udp" rule would always match there.
+     *
+     * DNS servers, in order:
+     *  - the server's own name ([Options.serverNames]): the network's resolvers, then
+     *    [SERVER_DNS], all direct, the last one finalQuery (never the tunnel: it
+     *    cannot carry the lookup it needs to come up); fake-IP and filtering answers dropped;
+     *  - "always VPN" domains: 1.1.1.1 through the tunnel;
+     *  - .ir / geosite:category-ir / "always direct" / learned names: [Options.localDns]
+     *    direct (what Iran sees), filtering and fake-IP answers dropped, then the tunnel;
+     *  - everything else: 1.1.1.1/8.8.8.8 through the tunnel only.
+     *
+     * [Options.geo] = false when geoip.dat/geosite.dat are missing: no geo matchers
+     * at all, only private CIDRs go direct (plus the user's own lists).
      */
     fun full(proxy: JSONObject, o: Options): String {
         val geo = o.geo
@@ -446,56 +654,105 @@ object XrayConfig {
                 .put("settings", JSONObject().put("name", TUN_NAME).put("mtu", o.mtu).put("userLevel", 8)
                     .put("gateway", JSONArray(listOf(TUN_GATEWAY4, TUN_GATEWAY6)))
                     .put("dns", JSONArray().put(TUN_DNS))
-                    .put("autoSystemRoutingTable", JSONArray(listOf("0.0.0.0/0", "::/0")))
-                    .put("autoOutboundsInterface", "auto")
+                    .put("autoSystemRoutingTable", JSONArray(TUN_ROUTES))
+                    .put("autoOutboundsInterface", o.outIface.ifBlank { "auto" })
                     .apply { if (o.wfp) put("autoSystemWfpBlockLeak", JSONArray(leaks)) })
                 .put("sniffing", sniff))
             .put(JSONObject().put("tag", SOCKS_IN).put("listen", "127.0.0.1").put("port", o.socksPort).put("protocol", "socks")
                 .put("settings", JSONObject().put("auth", "noauth").put("udp", false).put("userLevel", 8))
                 .put("sniffing", sniff))
+        // proxy must stay first: it is the default for everything no rule takes
         val outbounds = JSONArray()
-            .put(JSONObject(proxy.toString()).put("tag", PROXY))
-            // Xray's own DNS (cached) for direct sites instead of a lookup per connection
-            .put(JSONObject().put("tag", DIRECT).put("protocol", "freedom").put("settings", JSONObject().put("domainStrategy", "UseIPv4")))
+            .put(resolvedByXray(proxy).put("tag", PROXY))
+            // a domain sent direct is resolved by Xray's DNS (so by the Iranian resolver for .ir)
+            .put(JSONObject().put("tag", DIRECT).put("protocol", "freedom")
+                .put("streamSettings", JSONObject().put("sockopt", JSONObject().put("domainStrategy", "UseIPv4"))))
             .put(JSONObject().put("tag", BLOCK).put("protocol", "blackhole"))
             .put(JSONObject().put("tag", DNS_OUT).put("protocol", "dns"))
 
+        fun geoOk(m: String) = geo || !(m.startsWith("geoip:") || m.startsWith("geosite:"))
+        val ov = o.overrides
+        val vpnDomains = ov.alwaysVpn.domains.filter(::geoOk)
+        val vpnIps = ov.alwaysVpn.ips.filter(::geoOk)
+        val dirDomains = ov.alwaysDirect.domains.filter(::geoOk)
+        val dirIps = ov.alwaysDirect.ips.filter(::geoOk)
+        val localDns = o.localDns.ifEmpty { IR_FALLBACK_DNS }
+
+        // ---- DNS
+        val servers = JSONArray()
+        val serverNames = serverDomains(o.serverNames + serverAddress(proxy))
+        if (serverNames.isNotEmpty()) {
+            val via = (localDns.filter { it !in IR_FALLBACK_DNS } + SERVER_DNS).distinct()
+            via.forEachIndexed { i, ip ->
+                servers.put(JSONObject().put("address", ip).put("domains", JSONArray(serverNames.map { "full:$it" }))
+                    .put("unexpectedIPs", JSONArray(IR_SINKHOLE + FAKE_IP)).put("skipFallback", true)
+                    .put("tag", DNS_TAG_SERVER).put("timeoutMs", 3000)
+                    .apply { if (i == via.size - 1) put("finalQuery", true) })
+            }
+        }
+        // learned Iranian sites (exact hostnames whose tunnel answer was Iranian), DNS only, never "always VPN"
+        val learnedDns = if (o.iranDirect && geo) o.learned.mapNotNull { LearnedIr.candidate(it) }
+            .filter { !LearnedIr.inList(it, ov.alwaysVpn) }.distinct().map { "full:$it" } else emptyList()
+        val irDnsDomains = ((if (o.iranDirect) (if (geo) IR_DNS_DOMAINS else IR_DNS_DOMAINS_NOGEO) else emptyList()) + dirDomains + learnedDns).distinct()
+        if (vpnDomains.isNotEmpty()) {
+            // listed before the Iranian resolver, so it wins for e.g. an .ir panel abroad
+            servers.put(JSONObject().put("address", REMOTE_DNS[0]).put("domains", JSONArray(vpnDomains)).put("skipFallback", true))
+        }
+        if (irDnsDomains.isNotEmpty()) {
+            for (ip in localDns) {
+                servers.put(JSONObject().put("address", ip).put("domains", JSONArray(irDnsDomains))
+                    .put("unexpectedIPs", JSONArray(IR_SINKHOLE + FAKE_IP)).put("skipFallback", true)
+                    .put("tag", DNS_TAG_IR).put("timeoutMs", 2500))
+            }
+        }
+        for (ip in REMOTE_DNS) servers.put(ip)
+        val dns = JSONObject().put("servers", servers).put("queryStrategy", "UseIPv4").put("tag", DNS_TAG_REMOTE)
+
+        // ---- routing
         val rules = JSONArray()
         rules.put(JSONObject().put("inboundTag", JSONArray().put(TUN_IN)).put("port", "53").put("outboundTag", DNS_OUT))
         // the app's own exit-IP check always goes through the server
         rules.put(JSONObject().put("inboundTag", JSONArray().put(SOCKS_IN)).put("outboundTag", PROXY))
-        if (o.iranDirect) {
-            rules.put(JSONObject().put("domain", JSONArray(if (geo) IR_DOMAINS else IR_DOMAINS_NOGEO)).put("outboundTag", DIRECT))
-            rules.put(JSONObject().put("ip", JSONArray(if (geo) IR_IPS else PRIVATE_CIDRS)).put("outboundTag", DIRECT))
-        } else {
-            rules.put(JSONObject().put("ip", if (geo) JSONArray().put("geoip:private") else JSONArray(PRIVATE_CIDRS)).put("outboundTag", DIRECT))
+        // the server's own name can only be asked outside the tunnel
+        if (serverNames.isNotEmpty()) rules.put(JSONObject().put("inboundTag", JSONArray().put(DNS_TAG_SERVER)).put("outboundTag", DIRECT))
+        // foreign names are never asked outside the tunnel; Iranian ones are asked locally
+        rules.put(JSONObject().put("inboundTag", JSONArray().put(DNS_TAG_REMOTE)).put("outboundTag", PROXY))
+        if (irDnsDomains.isNotEmpty()) rules.put(JSONObject().put("inboundTag", JSONArray().put(DNS_TAG_IR)).put("outboundTag", DIRECT))
+        if (vpnDomains.isNotEmpty()) rules.put(JSONObject().put("domain", JSONArray(vpnDomains)).put("outboundTag", PROXY))
+        if (vpnIps.isNotEmpty()) rules.put(JSONObject().put("ip", JSONArray(vpnIps)).put("outboundTag", PROXY))
+        if (dirDomains.isNotEmpty()) rules.put(JSONObject().put("domain", JSONArray(dirDomains)).put("outboundTag", DIRECT))
+        if (dirIps.isNotEmpty()) rules.put(JSONObject().put("ip", JSONArray(dirIps)).put("outboundTag", DIRECT))
+        val directIps = when {
+            o.iranDirect && geo -> IR_IPS
+            geo -> listOf("geoip:private")
+            else -> PRIVATE_CIDRS
         }
+        rules.put(JSONObject().put("ip", JSONArray(directIps)).put("outboundTag", DIRECT))
         // QUIC through a TCP-based tunnel is often far slower than TCP (and some servers drop UDP): refused, the
-        // browser or app falls back to TCP right away
-        if (o.blockQuic) rules.put(JSONObject().put("network", "udp").put("port", "443").put("outboundTag", BLOCK))
-        rules.put(JSONObject().put("network", "tcp,udp").put("outboundTag", PROXY))
+        // browser or app falls back to TCP right away. Only what the rules above did not send direct.
+        if (o.blockQuic) rules.put(JSONObject().put("network", "udp").put("port", "443")
+            .put("ip", JSONArray(listOf("0.0.0.0/0", "::/0"))).put("outboundTag", BLOCK))
 
-        val servers = JSONArray()
-        // Iranian names from the ISP's resolver (Iranian CDNs answer by location), through the real adapter, cached
-        if (o.iranDirect && geo) servers.put(JSONObject().put("address", "localhost").put("domains", JSONArray(IR_DOMAINS.take(2))).put("skipFallback", true))
-        servers.put("1.1.1.1").put("8.8.8.8")
-        val dns = JSONObject().put("servers", servers).put("queryStrategy", "UseIPv4")
+        // IPIfNonMatch: a sniffed domain no domain rule takes is resolved (by the DNS above) and matched by IP
+        val resolve = o.iranDirect || vpnIps.isNotEmpty() || dirIps.isNotEmpty() || o.blockQuic
         val root = JSONObject()
-            .put("log", JSONObject().put("loglevel", "warning").put("access", "none"))
+            .put("log", JSONObject().put("loglevel", "warning").apply {
+                // DNS answers for learning go to a private file the app reads and empties
+                if (o.accessLog != null) put("access", o.accessLog).put("dnsLog", true) else put("access", "none")
+            })
             .put("policy", JSONObject().put("levels", JSONObject().put("8", JSONObject()
                 .put("handshake", 4).put("connIdle", 300).put("uplinkOnly", 1).put("downlinkOnly", 1))))
             .put("dns", dns)
             .put("inbounds", inbounds)
             .put("outbounds", outbounds)
-            // IPIfNonMatch: a sniffed domain that no domain rule takes is resolved once more, so geoip:ir still applies
-            .put("routing", JSONObject().put("domainStrategy", if (o.iranDirect) "IPIfNonMatch" else "AsIs").put("rules", rules))
+            .put("routing", JSONObject().put("domainStrategy", if (resolve) "IPIfNonMatch" else "AsIs").put("rules", rules))
         if (o.apiPort > 0) root.put("api", JSONObject().put("tag", API_TAG).put("listen", "127.0.0.1:${o.apiPort}").put("services", JSONArray().put("HandlerService")))
         return root.toString(2)
     }
 
-    /** A config file for `xray api ado`: just this outbound, tagged "proxy". */
+    /** A config file for `xray api ado`: just this outbound, tagged "proxy" (resolved by Xray's DNS, like in [full]). */
     fun outboundFile(proxy: JSONObject): String =
-        JSONObject().put("outbounds", JSONArray().put(JSONObject(proxy.toString()).put("tag", PROXY))).toString(2)
+        JSONObject().put("outbounds", JSONArray().put(resolvedByXray(proxy).put("tag", PROXY))).toString(2)
 
     // ---------------------------------------------------------------- server address
 
@@ -508,34 +765,6 @@ object XrayConfig {
     }
 
     fun isIpLiteral(h: String) = isIp(h.trim('[', ']'))
-
-    /**
-     * A copy of [proxy] that dials [ip] instead of its server name, with the
-     * name kept where the server sees it: TLS/REALITY serverName, and the
-     * Host of ws, httpupgrade, xhttp and the gRPC authority when the link left
-     * them empty (Xray would otherwise put the IP there). Nothing changes when
-     * the server is already an IP.
-     */
-    fun pin(proxy: JSONObject, ip: String): JSONObject {
-        val p = JSONObject(proxy.toString())
-        val name = serverAddress(p)
-        if (name.isEmpty() || isIpLiteral(name) || ip.isEmpty()) return p
-        val s = p.getJSONObject("settings")
-        val target = s.optJSONArray("vnext")?.optJSONObject(0) ?: s.optJSONArray("servers")?.optJSONObject(0) ?: s
-        target.put("address", ip)
-        val st = p.optJSONObject("streamSettings") ?: return p
-        st.optJSONObject("tlsSettings")?.let { if (it.optString("serverName").isEmpty()) it.put("serverName", name) }
-        st.optJSONObject("realitySettings")?.let { if (it.optString("serverName").isEmpty()) it.put("serverName", name) }
-        // where Xray takes the Host from when the link left it empty: TLS serverName (xhttp: REALITY's too), then the address
-        val tlsSni = st.optJSONObject("tlsSettings")?.optString("serverName").orEmpty()
-        val realitySni = st.optJSONObject("realitySettings")?.optString("serverName").orEmpty()
-        for (k in listOf("wsSettings", "httpupgradeSettings")) {
-            st.optJSONObject(k)?.let { if (it.optString("host").isEmpty() && tlsSni.isEmpty()) it.put("host", name) }
-        }
-        st.optJSONObject("xhttpSettings")?.let { if (it.optString("host").isEmpty() && tlsSni.isEmpty() && realitySni.isEmpty()) it.put("host", name) }
-        st.optJSONObject("grpcSettings")?.let { if (it.optString("authority").isEmpty() && tlsSni.isEmpty()) it.put("authority", name) }
-        return p
-    }
 
     // ---------------------------------------------------------------- diagnostics
 

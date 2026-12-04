@@ -48,6 +48,10 @@ data class State(
     val tunnels: List<WgTun> = emptyList(),
     val selected: String = "", // Cfg id used by the DNS tab
     val vpnSelected: String = "", // Cfg id used by the VPN tab
+    val alwaysVpn: String = "",    // VPN tab overrides, one domain or IP/CIDR per line (Windows 0.1.2 = Android 0.4.3)
+    val alwaysDirect: String = "",
+    val learnIr: Boolean = true,   // Windows 0.1.2 = Android 0.4.4: learn Iranian sites automatically
+    val learnedIr: List<app.xo.xray.LearnedSite> = emptyList(),
 )
 
 /**
@@ -126,6 +130,17 @@ class Store(dir: File) {
             selected = if (s.selected == cfgId) "" else s.selected,
             vpnSelected = if (s.vpnSelected == cfgId) "" else s.vpnSelected)
     }
+
+    /** The VPN tab's "always VPN" / "always direct" lists, as typed. */
+    fun setOverrides(alwaysVpn: String, alwaysDirect: String) =
+        edit { it.copy(alwaysVpn = alwaysVpn.trim(), alwaysDirect = alwaysDirect.trim()) }
+
+    /** The learned Iranian sites; [f] gets the current list. */
+    fun editLearned(f: (List<app.xo.xray.LearnedSite>) -> List<app.xo.xray.LearnedSite>) = edit { s ->
+        val n = f(s.learnedIr); if (n === s.learnedIr) s else s.copy(learnedIr = n)
+    }
+    fun clearLearned() = edit { it.copy(learnedIr = emptyList()) }
+    fun setLearnIr(on: Boolean) = edit { it.copy(learnIr = on) }
 
     fun select(cfgId: String) = edit { it.copy(selected = cfgId) }
     fun selectVpn(cfgId: String) = edit { it.copy(vpnSelected = cfgId) }
@@ -218,6 +233,12 @@ class Store(dir: File) {
             tunnels = j.optJSONArray("tunnels").objs().map { WgTun(it.getString("id"), it.getString("name"), it.getString("conf"), it.optString("ribbon")) },
             selected = j.optString("selected"),
             vpnSelected = j.optString("vpnSelected"),
+            alwaysVpn = j.optString("alwaysVpn"),
+            alwaysDirect = j.optString("alwaysDirect"),
+            learnIr = j.optBoolean("learnIr", true),
+            learnedIr = j.optJSONArray("learnedIr").objs().mapNotNull { o ->
+                o.optString("h").takeIf { it.isNotEmpty() }?.let { app.xo.xray.LearnedSite(it, o.optLong("t"), o.optLong("u", o.optLong("t"))) }
+            },
         )
     } catch (_: Exception) {
         State()
@@ -236,6 +257,10 @@ class Store(dir: File) {
         j.put("tunnels", JSONArray(s.tunnels.map { JSONObject().put("id", it.id).put("name", it.name).put("conf", it.conf).put("ribbon", it.ribbon) }))
         j.put("selected", s.selected)
         j.put("vpnSelected", s.vpnSelected)
+        j.put("alwaysVpn", s.alwaysVpn)
+        j.put("alwaysDirect", s.alwaysDirect)
+        j.put("learnIr", s.learnIr)
+        j.put("learnedIr", JSONArray(s.learnedIr.map { JSONObject().put("h", it.host).put("t", it.learnedAt).put("u", it.usedAt) }))
         val tmp = File(file.path + ".tmp")
         tmp.writeText(j.toString())
         // Windows: renameTo does not replace an existing file

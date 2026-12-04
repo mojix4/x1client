@@ -27,19 +27,38 @@ class SwitchTest {
     }
 
     @Test fun killSwitchCommand() {
-        val c = KillSwitch.command("C:\\Program Files\\X1\\app\\resources\\xray.exe", listOf("1.2.3.4", "1.2.3.4", "2001:db8::1", "bad;x"), strict = true, lan = true)
-        assertEquals("SET|exe=C:\\Program Files\\X1\\app\\resources\\xray.exe|tun4=172.19.0.0/30|tun6=fdfe:dcba:9876::/126|ip=1.2.3.4,2001:db8::1|strict=1|lan=1", c)
-        // strict without a known server address would leave xray.exe nowhere to go: not strict then
-        assertTrue(KillSwitch.command("x.exe", emptyList(), strict = true, lan = false).endsWith("|ip=|strict=0|lan=0"))
-        assertFalse(runCatching { KillSwitch.command("a|b.exe", emptyList(), true, true) }.isSuccess)
+        // 0.1.2: no server addresses: xray.exe may reach anything, through any adapter
+        val c = KillSwitch.command("C:\\Program Files\\X1\\app\\resources\\xray.exe", lan = true)
+        assertEquals("SET|exe=C:\\Program Files\\X1\\app\\resources\\xray.exe|tun4=172.19.0.0/30|tun6=fdfe:dcba:9876::/126|lan=1", c)
+        assertTrue(KillSwitch.command("x.exe", lan = false).endsWith("|lan=0"))
+        assertFalse(runCatching { KillSwitch.command("a|b.exe", true) }.isSuccess)
     }
 
     @Test fun guardSourcesAreBundled() {
         val cs = javaClass.classLoader.getResourceAsStream("x1/guard.cs")!!.readBytes().decodeToString()
         val ps = javaClass.classLoader.getResourceAsStream("x1/guard.ps1")!!.readBytes().decodeToString()
-        assertTrue(cs.contains("FwpmEngineOpen0") && cs.contains("SESSION_FLAG_DYNAMIC"))
-        // the TUN subnets the helper permits are the ones the config gives the adapter
+        assertTrue(cs.contains("FwpmEngineOpen0") && cs.contains("FwpmFilterDeleteByKey0") && cs.contains("\"STATE\""))
+        // 0.1.2: static filters (they outlive a crash), never persistent ones (a reboot always removes them)
+        assertFalse(cs.contains("SESSION_FLAG_DYNAMIC"))
+        assertFalse(cs.contains("FLAG_PERSISTENT"))
+        // no per-server-address rule left
+        assertFalse(cs.contains("strict"))
         assertTrue(ps.contains("READY"))
+    }
+
+    @Test fun inPlaceOnlyWhenTheRunningDnsKnowsTheNewServer() {
+        val named = a.copy(outbound = """{"settings":{"vnext":[{"address":"a.example.com"}]}}""", serverNames = listOf("a.example.com", "b.example.com"))
+        val toB = named.copy(cfgId = "b", outbound = """{"settings":{"vnext":[{"address":"B.example.com"}]}}""")
+        val toC = named.copy(cfgId = "c", outbound = """{"settings":{"servers":[{"address":"c.example.com"}]}}""")
+        val toIp = named.copy(cfgId = "d", outbound = """{"settings":{"servers":[{"address":"5.6.7.8"}]}}""")
+        assertEquals(XrayWin.Mode.IN_PLACE, XrayWin.mode(true, 10085, named, toB))
+        assertEquals(XrayWin.Mode.IN_PLACE, XrayWin.mode(true, 10085, named, toIp))
+        // a server the running Xray cannot resolve direct (a config added later): restart behind the kill switch
+        assertEquals(XrayWin.Mode.RESTART, XrayWin.mode(true, 10085, named, toC))
+        // the override lists and learning are in the config: a change restarts
+        assertEquals(XrayWin.Mode.RESTART, XrayWin.mode(true, 10085, named, toB.copy(alwaysVpn = "x.com")))
+        assertEquals(XrayWin.Mode.RESTART, XrayWin.mode(true, 10085, named, toB.copy(alwaysDirect = "y.com")))
+        assertEquals(XrayWin.Mode.RESTART, XrayWin.mode(true, 10085, named, toB.copy(learnIr = true)))
     }
 
     @Test fun timelineKeepsTheLatest() {

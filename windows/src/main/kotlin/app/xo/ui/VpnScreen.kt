@@ -129,8 +129,7 @@ fun MiniPowerVpn(vm: Vm) {
         ms = if (xs.on) vm.vpnMs else sel?.let { vm.pings[it.second.id] },
         onPing = {
             if (xs.on) vm.liveTick++ else sel?.let { s ->
-                vm.pings[s.second.id] = Vm.TESTING; vm.pingTab[s.second.id] = 1
-                vm.launch { vm.pings[s.second.id] = vm.pingVpn(s.second) }
+                vm.pingOne(s.second, vpn = true)
             }
         },
         onToggle = { if (xs.on) vm.stopVpn() else vm.startVpn() },

@@ -33,6 +33,22 @@ object Diag {
         b.append("settings: kill_switch=${Prefs.app.getBoolean("kill_switch", true)} block_quic=${Prefs.app.getBoolean("block_quic", true)} iran_direct=${Prefs.app.getBoolean("iran_direct", true)}\n")
         if (xs.note.isNotEmpty()) b.append("note: ${xs.note}\n")
         if (KillSwitch.lastCommand.isNotEmpty()) b.append("kill switch rules: ${KillSwitch.lastCommand.substringAfter("|").replace(Regex("exe=[^|]*"), "exe=xray.exe")}\n")
+        b.append("kill switch: ${when { KillSwitch.active && (xs.on) -> "ON (VPN up)"; KillSwitch.active -> "ON, VPN down: internet blocked"; xs.on -> "off (setting or failed)"; else -> "off" }} · static WFP filters, removed by turning the VPN off or a Windows restart\n")
+        b.append(safe { app.xo.data.Store(Paths.data).state.value.let { "overrides: alwaysVpn ${it.alwaysVpn.lines().count { l -> l.isNotBlank() }} lines, alwaysDirect ${it.alwaysDirect.lines().count { l -> l.isNotBlank() }} lines · learnIr=${it.learnIr} learned=${it.learnedIr.size}" } }).append('\n')
+
+        section("Outbound interface (Xray's own connections)")
+        b.append("in use: ${xs.outIface.ifEmpty { if (xs.on) "auto (Xray's pick)" else "-" }}\n")
+        b.append("why: ${XrayWin.lastIfaceWhy.ifEmpty { "(not picked yet)" }}\n")
+        val snap = try { NetRoutes.snapshot() } catch (_: Throwable) { null }
+        if (snap != null) {
+            val now = NetRoutes.choose(snap, current = xs.outIface)
+            b.append("pick now: ${now?.why ?: "no interface routes to the internet"}\n")
+            b.append("interfaces left out: " + snap.ifaces.values.mapNotNull { i -> NetRoutes.unfit(i)?.let { "${i.alias.ifEmpty { "#" + i.index }} ($it)" } }.joinToString("; ").ifEmpty { "none" } + "\n")
+            val split = NetRoutes.splitRouteAdapters(snap)
+            b.append("other adapters with split routes (0/1, 128/1): ${split.joinToString("; ").ifEmpty { "none" }}\n")
+            b.append("default/split routes (X1 must win: its /1 routes at metric 0):\n").append(NetRoutes.summary(snap)).append('\n')
+            b.append("DNS servers of the way out: ${now?.iface?.dns?.joinToString(",")?.ifEmpty { "none" } ?: "-"} -> Iranian resolvers used: ${app.xo.xray.XrayConfig.localDns(now?.iface?.dns.orEmpty()).joinToString(",")}\n")
+        } else b.append("route table not readable\n")
         val ds = DnsMode.status.value
         b.append("DNS tab: on=${ds.on} entry=${ds.entry} tcp=${ds.tcp} · DNS backup pending=${safe { DnsMode.guard.hasBackup().toString() }}\n")
 
@@ -77,6 +93,18 @@ object Diag {
         b.append("DNS resolver seen by the internet: ${edns?.let { try { JSONObject(it).optJSONObject("dns")?.let { d -> d.optString("ip") + " " + d.optString("geo") } } catch (_: Exception) { null } } ?: edns ?: "no answer"}\n")
         val v6 = get("https://api6.ipify.org", 6000)
         b.append("IPv6 out: ${v6 ?: "none (blocked or no IPv6) - good"}\n")
+        // DNS straight to the real networks' resolvers, as any app could try: must not get out (kill switch / Xray's filters)
+        val outside = safe {
+            val snap = NetRoutes.snapshot()
+            val ips = snap?.ifaces?.values?.filter { !NetRoutes.isOurTun(it) }?.flatMap { it.dns }?.distinct().orEmpty().take(4)
+            if (ips.isEmpty()) "no resolvers on other adapters" else ips.joinToString("; ") { ip ->
+                val r = app.xo.dns.DnsWire.udp(ip, app.xo.dns.DnsWire.queryA("www.example.com"), 2500)
+                "$ip " + if (r == null) "blocked (good)" else "ANSWERED: DNS LEAK outside the VPN"
+            }
+        }
+        b.append("DNS to the network's own resolvers, bypassing the TUN: $outside\n")
+        val pub = safe { if (app.xo.dns.DnsWire.udp("9.9.9.9", app.xo.dns.DnsWire.queryA("www.example.com"), 2500) == null) "no answer" else "answered (through the TUN, which is fine)" }
+        b.append("DNS to 9.9.9.9 (goes into the TUN): $pub\n")
         b.append("AAAA for google.com (expected none, Xray's DNS asks IPv4 only): ${safe { InetAddress.getAllByName("www.google.com").filter { it.address.size == 16 }.joinToString { it.hostAddress }.ifEmpty { "none" } }}\n")
         b.append("WebRTC: browser-side; Chrome/Edge/Firefox can reveal local addresses to sites. With the TUN + kill switch the public one is the server's. Check browserleaks.com/webrtc if needed.\n")
         return b.toString()

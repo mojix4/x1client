@@ -1,15 +1,22 @@
 // X1 kill switch: Windows Filtering Platform filters that let traffic leave
-// only through the VPN (the TUN's own addresses), plus xray.exe itself,
-// loopback, DHCP/IPv6 neighbor discovery and (optionally) the local network.
-// Everything else, in both directions, is blocked: during a reconnect or a
-// switch, after Xray dies, after sleep or a network change.
+// only through the VPN (the TUN's own addresses), plus xray.exe itself (to any
+// address, through any adapter: it reaches the server, the Iranian sites that
+// go direct and the resolvers for both), loopback, DHCP/IPv6 neighbor
+// discovery and (optionally) the local network. Everything else, IPv4 and
+// IPv6, in both directions and on every adapter, is blocked: during a
+// reconnect or a switch, after Xray dies, after sleep or a network change.
+// Nothing in here depends on which adapter is the way out (0.1.2).
 //
 // Loaded by guard.ps1 with Add-Type (Windows PowerShell 5.1, so C# 5 only).
-// The filters live in a dynamic WFP session that belongs to that PowerShell
-// process: they disappear when it exits, when X1 closes its stdin, or when X1
-// itself dies (stdin closes then too), so the network can never stay locked
-// after X1 is gone. Struct layouts are written by hand for x64, the same as
-// Xray-core's proxy/tun/tun_windows_wfp.go.
+//
+// 0.1.2: the filters are static WFP objects (not in a dynamic session), with
+// fixed keys: they stay when X1 or this helper dies, so a crash never opens
+// the internet, and they are gone after a reboot (Windows only keeps objects
+// marked persistent, which these are not), so they can never lock the
+// computer for good. X1 removes them when the user turns the VPN off
+// ("OFF"), and on start it finds ones a crash left ("STATE") and offers to
+// reconnect or open the internet. Struct layouts are written by hand for x64,
+// the same as Xray-core's proxy/tun/tun_windows_wfp.go.
 using System;
 using System.Collections.Generic;
 using System.Net;
@@ -27,12 +34,15 @@ namespace X1
         [DllImport("fwpuclnt.dll")] static extern uint FwpmTransactionAbort0(IntPtr engine);
         [DllImport("fwpuclnt.dll")] static extern uint FwpmSubLayerAdd0(IntPtr engine, IntPtr subLayer, IntPtr sd);
         [DllImport("fwpuclnt.dll")] static extern uint FwpmFilterAdd0(IntPtr engine, IntPtr filter, IntPtr sd, out ulong id);
-        [DllImport("fwpuclnt.dll")] static extern uint FwpmFilterDeleteById0(IntPtr engine, ulong id);
+        [DllImport("fwpuclnt.dll")] static extern uint FwpmFilterDeleteByKey0(IntPtr engine, ref Guid key);
+        [DllImport("fwpuclnt.dll")] static extern uint FwpmFilterGetByKey0(IntPtr engine, ref Guid key, out IntPtr filter);
+        [DllImport("fwpuclnt.dll")] static extern uint FwpmSubLayerDeleteByKey0(IntPtr engine, ref Guid key);
+        [DllImport("fwpuclnt.dll")] static extern uint FwpmSubLayerGetByKey0(IntPtr engine, ref Guid key, out IntPtr subLayer);
         [DllImport("fwpuclnt.dll", CharSet = CharSet.Unicode)] static extern uint FwpmGetAppIdFromFileName0(string fileName, out IntPtr appId);
         [DllImport("fwpuclnt.dll")] static extern void FwpmFreeMemory0(ref IntPtr p);
 
         const uint RPC_C_AUTHN_WINNT = 10;
-        const uint SESSION_FLAG_DYNAMIC = 1;
+        const uint FWP_E_FILTER_NOT_FOUND = 0x80320003, FWP_E_SUBLAYER_NOT_FOUND = 0x80320007, FWP_E_ALREADY_EXISTS = 0x80320009;
         const uint FILTER_FLAG_CLEAR_ACTION_RIGHT = 8;
         const uint FWP_UINT8 = 1, FWP_UINT16 = 2, FWP_UINT32 = 3, FWP_BYTE_BLOB_TYPE = 12, FWP_V4_ADDR_MASK = 0x100, FWP_V6_ADDR_MASK = 0x101;
         const uint MATCH_EQUAL = 0, MATCH_FLAGS_ALL_SET = 6;
@@ -56,9 +66,15 @@ namespace X1
         // The heaviest matching filter of the sublayer decides.
         const byte W_BLOCK_ALL = 0, W_LAN = 1, W_BLOCK_NAMES = 2, W_PERMIT = 3, W_XRAY = 4;
 
+        // fixed keys: a later X1 (after a crash) finds and removes what an earlier one left
+        static readonly Guid SUBLAYER = new Guid("58314b53-0000-4c12-8a31-5831204b5300");
+        const int SLOTS = 256;
+        /// <summary>Filter key of slot [i] in bank [bank] (0 or 1): replacing goes to the other bank, in one transaction.</summary>
+        static Guid Key(int bank, int i) { return new Guid(0x58314b46 + bank, (short)i, 0x4c12, 0x8a, 0x31, 0x58, 0x31, 0x20, 0x4b, 0x46, 0x00); }
+
         IntPtr engine = IntPtr.Zero;
-        Guid sublayer = Guid.NewGuid();
-        readonly List<ulong> ids = new List<ulong>();
+        int bank = -1; // the bank in use, -1 none
+        int count = 0;
         readonly List<IntPtr> mem = new List<IntPtr>();
 
         public Guard()
@@ -66,25 +82,72 @@ namespace X1
             if (IntPtr.Size != 8) throw new Exception("64-bit Windows only");
             IntPtr session = Alloc(72);
             Marshal.WriteIntPtr(session, 16, Str("X1 kill switch"));
-            Marshal.WriteInt32(session, 32, (int)SESSION_FLAG_DYNAMIC);
+            // not dynamic: what is added outlives this session (until it is deleted or Windows restarts)
             IntPtr e;
             Check(FwpmEngineOpen0(IntPtr.Zero, RPC_C_AUTHN_WINNT, IntPtr.Zero, session, out e), "FwpmEngineOpen0");
             engine = e;
+            FreeAll();
+            bank = BankInUse();
+            count = bank < 0 ? 0 : Count(bank);
+        }
+
+        bool Exists(Guid k)
+        {
+            IntPtr f;
+            if (FwpmFilterGetByKey0(engine, ref k, out f) != 0) return false;
+            FwpmFreeMemory0(ref f);
+            return true;
+        }
+
+        int BankInUse()
+        {
+            for (int b = 0; b < 2; b++) if (Exists(Key(b, 0))) return b;
+            return -1;
+        }
+
+        int Count(int b) { int n = 0; while (n < SLOTS && Exists(Key(b, n))) n++; return n; }
+
+        bool SublayerExists()
+        {
+            Guid k = SUBLAYER;
+            IntPtr p;
+            if (FwpmSubLayerGetByKey0(engine, ref k, out p) != 0) return false;
+            FwpmFreeMemory0(ref p);
+            return true;
+        }
+
+        void AddSublayer()
+        {
             IntPtr sl = Alloc(72);
-            WriteGuid(sl, 0, sublayer);
+            WriteGuid(sl, 0, SUBLAYER);
             Marshal.WriteIntPtr(sl, 16, Str("X1 kill switch"));
             Marshal.WriteInt16(sl, 64, unchecked((short)0xfffe));
-            try { Check(FwpmSubLayerAdd0(engine, sl, IntPtr.Zero), "FwpmSubLayerAdd0"); }
-            finally { FreeAll(); }
+            uint r = FwpmSubLayerAdd0(engine, sl, IntPtr.Zero);
+            if (r != 0 && r != FWP_E_ALREADY_EXISTS) Check(r, "FwpmSubLayerAdd0");
+        }
+
+        /// <summary>The keys of every filter of both banks that exists (whatever an earlier run left), looked up before a transaction.</summary>
+        List<Guid> ExistingKeys()
+        {
+            List<Guid> keys = new List<Guid>();
+            for (int b = 0; b < 2; b++)
+                for (int i = 0; i < SLOTS; i++)
+                {
+                    Guid k = Key(b, i);
+                    if (!Exists(k)) break; // a bank is always filled from slot 0 on, in one transaction
+                    keys.Add(k);
+                }
+            return keys;
         }
 
         /// <summary>
-        /// One line from X1: "SET|exe=C:\..\xray.exe|tun4=172.19.0.0/30|tun6=fdfe::/126|ip=1.2.3.4,::1|strict=1|lan=1",
-        /// or "OFF". Answers "OK n" (filters in place) or throws.
+        /// One line from X1: "SET|exe=C:\..\xray.exe|tun4=172.19.0.0/30|tun6=fdfe::/126|lan=1", "OFF" or
+        /// "STATE". Answers "OK n" (n filters in place now) or throws.
         /// </summary>
         public string Command(string line)
         {
             string[] parts = line.Split('|');
+            if (parts[0] == "STATE") { bank = BankInUse(); count = bank < 0 ? 0 : Count(bank); return "OK " + count; }
             if (parts[0] == "OFF") { Replace(null); return "OK 0"; }
             if (parts[0] != "SET") throw new Exception("unknown command");
             Dictionary<string, string> kv = new Dictionary<string, string>();
@@ -94,18 +157,27 @@ namespace X1
                 if (eq > 0) kv[parts[i].Substring(0, eq)] = parts[i].Substring(eq + 1);
             }
             Replace(kv);
-            return "OK " + ids.Count;
+            return "OK " + count;
         }
 
         /// <summary>The old filters go and the new ones come in one transaction: no moment without a rule.</summary>
         void Replace(Dictionary<string, string> kv)
         {
+            int next = BankInUse() == 0 ? 1 : 0;
+            // looked up first: inside the transaction only calls that succeed (no "not found" in the middle of it)
+            List<Guid> old = ExistingKeys();
+            bool hasSublayer = SublayerExists();
             Check(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0");
             List<ulong> added = new List<ulong>();
             try
             {
-                foreach (ulong id in ids) FwpmFilterDeleteById0(engine, id);
-                if (kv != null) AddAll(kv, added);
+                foreach (Guid k in old) { Guid key = k; Check(FwpmFilterDeleteByKey0(engine, ref key), "FwpmFilterDeleteByKey0"); }
+                if (kv != null) { if (!hasSublayer) AddSublayer(); AddAll(kv, added, next); }
+                else if (hasSublayer)
+                {
+                    Guid s = SUBLAYER;
+                    Check(FwpmSubLayerDeleteByKey0(engine, ref s), "FwpmSubLayerDeleteByKey0");
+                }
                 Check(FwpmTransactionCommit0(engine), "FwpmTransactionCommit0");
             }
             catch
@@ -115,22 +187,18 @@ namespace X1
                 throw;
             }
             FreeAll();
-            ids.Clear();
-            ids.AddRange(added);
+            bank = kv == null ? -1 : next;
+            count = added.Count;
         }
 
-        void AddAll(Dictionary<string, string> kv, List<ulong> added)
+        int slot;
+        int slotBank;
+
+        void AddAll(Dictionary<string, string> kv, List<ulong> added, int toBank)
         {
+            slot = 0; slotBank = toBank;
             string exe = Get(kv, "exe");
-            bool strict = Get(kv, "strict") == "1";
             bool lan = Get(kv, "lan") == "1";
-            List<IPAddress> v4 = new List<IPAddress>(), v6 = new List<IPAddress>();
-            foreach (string s in Get(kv, "ip").Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
-            {
-                IPAddress a;
-                if (!IPAddress.TryParse(s.Trim(), out a)) continue;
-                if (a.AddressFamily == AddressFamily.InterNetworkV6) v6.Add(a); else v4.Add(a);
-            }
             IntPtr appId = IntPtr.Zero;
             if (exe.Length > 0) Check(FwpmGetAppIdFromFileName0(exe, out appId), "FwpmGetAppIdFromFileName0 " + exe);
             try
@@ -140,21 +208,12 @@ namespace X1
                     bool v6l = l >= 2, connect = l % 2 == 0;
                     Guid layer = l == 0 ? LAYER_CONNECT_V4 : l == 1 ? LAYER_RECV_V4 : l == 2 ? LAYER_CONNECT_V6 : LAYER_RECV_V6;
 
-                    // xray.exe: a hard permit out (other sublayers' blocks, Windows Firewall among them, do not override it);
-                    // in strict mode only to the server's addresses.
-                    if (appId != IntPtr.Zero && (connect || !strict))
-                    {
-                        List<IntPtr> c = new List<IntPtr>();
-                        c.Add(Cond(COND_APP_ID, MATCH_EQUAL, FWP_BYTE_BLOB_TYPE, appId));
-                        bool skip = false;
-                        if (strict)
-                        {
-                            List<IPAddress> to = v6l ? v6 : v4;
-                            if (to.Count == 0) skip = true;
-                            foreach (IPAddress a in to) c.Add(Remote(a, v6l ? 128 : 32));
-                        }
-                        if (!skip) added.Add(Add(layer, "permit xray.exe", connect ? FILTER_FLAG_CLEAR_ACTION_RIGHT : 0, ACTION_PERMIT, W_XRAY, c));
-                    }
+                    // xray.exe (by its full path): a hard permit out to anywhere, through any adapter (other sublayers'
+                    // blocks, Windows Firewall among them, do not override it), so it reaches the server, the direct
+                    // sites and the resolvers whichever adapter is the way out. Replies to it come in.
+                    if (appId != IntPtr.Zero)
+                        added.Add(Add(layer, "permit xray.exe", connect ? FILTER_FLAG_CLEAR_ACTION_RIGHT : 0, ACTION_PERMIT, W_XRAY,
+                            L(Cond(COND_APP_ID, MATCH_EQUAL, FWP_BYTE_BLOB_TYPE, appId))));
 
                     // loopback
                     added.Add(Add(layer, "permit loopback", 0, ACTION_PERMIT, W_PERMIT, L(Cond(COND_FLAGS, MATCH_FLAGS_ALL_SET, FWP_UINT32, (IntPtr)FLAG_IS_LOOPBACK))));
@@ -228,8 +287,6 @@ namespace X1
             return c;
         }
 
-        IntPtr Remote(IPAddress a, int bits) { return Prefix(COND_REMOTE_ADDRESS, a, bits); }
-
         /// <summary>FWP_V4_ADDR_AND_MASK (host byte order) or FWP_V6_ADDR_AND_MASK.</summary>
         IntPtr Prefix(Guid field, IPAddress a, int bits)
         {
@@ -254,11 +311,13 @@ namespace X1
         // action 128 {type; GUID 132}, providerContextKey 152, reserved 168, filterId 176, effectiveWeight 184
         ulong Add(Guid layer, string name, uint flags, uint action, byte weight, List<IntPtr> conds)
         {
+            if (slot >= SLOTS) throw new Exception("too many filters");
             IntPtr f = Alloc(200);
+            WriteGuid(f, 0, Key(slotBank, slot++));
             Marshal.WriteIntPtr(f, 16, Str("X1 kill switch: " + name));
             Marshal.WriteInt32(f, 32, (int)flags);
             WriteGuid(f, 64, layer);
-            WriteGuid(f, 80, sublayer);
+            WriteGuid(f, 80, SUBLAYER);
             Marshal.WriteInt32(f, 96, (int)FWP_UINT8);
             Marshal.WriteInt64(f, 104, weight);
             Marshal.WriteInt32(f, 112, conds.Count);

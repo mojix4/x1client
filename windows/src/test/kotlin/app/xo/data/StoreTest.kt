@@ -29,4 +29,22 @@ class StoreTest {
         s.deleteRibbon(r1.id)
         assertEquals("", Store(dir).state.value.selected)
     }
+
+    @Test fun overridesAndLearnedSitesSurviveRestart() {
+        val dir = Files.createTempDirectory("x1l").toFile()
+        val s = Store(dir)
+        assertTrue(s.state.value.learnIr) // on by default, like Android
+        s.setOverrides("  panel.example.ir\n", "bank.example.com")
+        s.editLearned { it + app.xo.xray.LearnedSite("www.digikala.com", 10, 20) }
+        s.setLearnIr(false)
+        val t = Store(dir).state.value
+        assertEquals("panel.example.ir", t.alwaysVpn); assertEquals("bank.example.com", t.alwaysDirect)
+        assertEquals(listOf(app.xo.xray.LearnedSite("www.digikala.com", 10, 20)), t.learnedIr)
+        assertEquals(false, t.learnIr)
+        s.clearLearned()
+        assertTrue(Store(dir).state.value.learnedIr.isEmpty())
+        // same keys as the Android app's xo.json
+        val j = dir.resolve("xo.json").readText()
+        for (k in listOf("\"alwaysVpn\"", "\"alwaysDirect\"", "\"learnIr\"", "\"learnedIr\"")) assertTrue(k, j.contains(k))
+    }
 }
