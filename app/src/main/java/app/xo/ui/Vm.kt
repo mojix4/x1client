@@ -56,6 +56,12 @@ abstract class Vm {
     abstract fun stopVpn()
     /** Saves the setting; a running VPN reconnects with it. */
     abstract fun changeIranDirect(on: Boolean)
+    /** Saves the "always VPN" / "always direct" lists; a running VPN reconnects with them. */
+    abstract fun changeOverrides(alwaysVpn: String, alwaysDirect: String)
+    /** 0.4.4: turns learning Iranian sites on/off; a running VPN reconnects. */
+    abstract fun changeLearnIr(on: Boolean)
+    /** 0.4.4: forgets every learned Iranian site; a running VPN reconnects. */
+    abstract fun clearLearned()
 
     fun bindSnack(s: SnackbarHostState) { snack = s }
     fun toast(msg: String) { val s = snack ?: return; launch { s.currentSnackbarData?.dismiss(); s.showSnackbar(msg) } }
@@ -72,6 +78,12 @@ abstract class Vm {
     }
 
     /**
+     * One gate for every ping in the app (ping-all, a tapped chip, the mini
+     * bar, WireGuard): at most 3 tests run at once, whatever started them.
+     */
+    val pingGate = kotlinx.coroutines.sync.Semaphore(3)
+
+    /**
      * Pings a ribbon's configs. [vpn] (the VPN tab): Xray's real delay, the
      * same number v2rayNG shows; DNS tab: the server's own reply time.
      */
@@ -80,12 +92,39 @@ abstract class Vm {
         if (r.configs.isEmpty()) { toast("این ریبون کانفیگی ندارد"); return }
         r.configs.forEach { pings[it.id] = TESTING; pingTab[it.id] = if (vpn) 1 else 0 }
         if (!vpn) {
-            launch { Pinger.many(r.configs.map { Pinger.target(it) }) { id, ms -> pings[id] = ms } }
+            launch { Pinger.many(r.configs.map { Pinger.target(it) }, pingGate) { id, ms -> pings[id] = ms } }
             return
         }
         // each test starts a small Xray core of its own: a few at a time
-        val gate = kotlinx.coroutines.sync.Semaphore(3)
-        r.configs.forEach { c -> launch { pings[c.id] = gate.withPermit { pingVpn(c) } } }
+        r.configs.forEach { c -> launch { pings[c.id] = pingGate.withPermit { pingVpn(c) } } }
+    }
+
+    /** 0.4.4: re-pings one config (a tap on its ping chip); ignored while it is already being tested. */
+    fun pingOne(c: Cfg, vpn: Boolean) {
+        if (pings[c.id] == TESTING) return
+        pings[c.id] = TESTING; pingTab[c.id] = if (vpn) 1 else 0
+        launch {
+            val ms = try {
+                pingGate.withPermit { if (vpn) pingVpn(c) else Pinger.one(Pinger.target(c)) }
+            } catch (e: Throwable) { pings[c.id] = Pinger.FAIL; throw e }
+            pings[c.id] = ms
+        }
+    }
+
+    /** 0.4.4: re-pings one WireGuard tunnel (a tap on its ping chip). */
+    fun pingTunnel(t: WgTun) {
+        if (pings[t.id] == TESTING) return
+        pings[t.id] = TESTING
+        launch {
+            val ms = try { pingGate.withPermit { Pinger.one(wgTarget(t)) } } catch (e: Throwable) { pings[t.id] = Pinger.FAIL; throw e }
+            pings[t.id] = ms
+        }
+    }
+
+    private fun wgTarget(t: WgTun): Pinger.Target {
+        val ep = Links.wgEndpoint(t.conf)
+        val host = if (ep.startsWith("[")) ep.substringAfter('[').substringBefore(']') else ep.substringBeforeLast(':')
+        return Pinger.Target(t.id, host, 0, Pinger.Mode.UDP)
     }
 
     /**
@@ -110,13 +149,7 @@ abstract class Vm {
     fun pingTunnels() {
         val ts = store.state.value.tunnels
         ts.forEach { pings[it.id] = TESTING }
-        launch {
-            Pinger.many(ts.map {
-                val ep = Links.wgEndpoint(it.conf)
-                val host = if (ep.startsWith("[")) ep.substringAfter('[').substringBefore(']') else ep.substringBeforeLast(':')
-                Pinger.Target(it.id, host, 0, Pinger.Mode.UDP)
-            }) { id, ms -> pings[id] = ms }
-        }
+        launch { Pinger.many(ts.map { wgTarget(it) }, pingGate) { id, ms -> pings[id] = ms } }
     }
 
     /** Live ping of the connection that is on, and where it comes out. */

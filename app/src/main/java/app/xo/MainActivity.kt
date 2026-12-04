@@ -277,6 +277,35 @@ class MainActivity : ComponentActivity() {
                 toast(if (on) "سایت‌های ایرانی مستقیم؛ VPN دوباره وصل می‌شود" else "همه چیز از VPN؛ VPN دوباره وصل می‌شود")
             }
         }
+
+        override fun changeOverrides(alwaysVpn: String, alwaysDirect: String) {
+            store.setOverrides(alwaysVpn, alwaysDirect)
+            val xs = XrayVpnService.status.value
+            if (xs.on || xs.starting) {
+                connectVpn(if (store.cfg(xs.cfgId) != null) xs.cfgId else store.state.value.vpnSelected)
+                toast("استثناها ذخیره شد؛ VPN دوباره وصل می‌شود")
+            } else toast("استثناها ذخیره شد")
+        }
+
+        override fun changeLearnIr(on: Boolean) {
+            store.setLearnIr(on)
+            val xs = XrayVpnService.status.value
+            if (xs.on || xs.starting) {
+                connectVpn(if (store.cfg(xs.cfgId) != null) xs.cfgId else store.state.value.vpnSelected)
+                toast(if (on) "یادگیری خودکار روشن شد؛ VPN دوباره وصل می‌شود" else "یادگیری خودکار خاموش شد؛ VPN دوباره وصل می‌شود")
+            }
+        }
+
+        override fun clearLearned() {
+            store.clearLearned()
+            // answers of this session not read yet must not bring them back on the reconnect
+            try { java.io.File(noBackupFilesDir, "xray-dns.log").takeIf { it.exists() }?.let { f -> java.io.RandomAccessFile(f, "rw").use { it.setLength(0) } } } catch (_: Throwable) {}
+            val xs = XrayVpnService.status.value
+            if (xs.on || xs.starting) {
+                connectVpn(if (store.cfg(xs.cfgId) != null) xs.cfgId else store.state.value.vpnSelected)
+                toast("سایت‌های یادگرفته پاک شد؛ VPN دوباره وصل می‌شود")
+            } else toast("سایت‌های یادگرفته پاک شد")
+        }
     }
 }
 

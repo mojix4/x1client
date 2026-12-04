@@ -195,6 +195,11 @@ class XrayConfigTest {
 
     private fun rules(cfg: JSONObject) = cfg.getJSONObject("routing").getJSONArray("rules").let { a -> (0 until a.length()).map { a.getJSONObject(it) } }
 
+    private fun outs(cfg: JSONObject) = cfg.getJSONArray("outbounds").let { a -> (0 until a.length()).map { a.getJSONObject(it) } }
+    private fun dnsServers(cfg: JSONObject) = cfg.getJSONObject("dns").getJSONArray("servers").let { a -> (0 until a.length()).map { a.get(it) } }
+    private fun ruleIndex(r: List<JSONObject>, key: String, value: String) =
+        r.indexOfFirst { it.has(key) && it.getJSONArray(key).strs().contains(value) }
+
     @Test fun fullConfigIranDirect() {
         val out = XrayConfig.outbound("vless://u@1.2.3.4:443?security=tls&sni=a.com")
         val cfg = JSONObject(XrayConfig.full(out, iranDirect = true, socksPort = 10999))
@@ -202,18 +207,125 @@ class XrayConfigTest {
         assertEquals("tun", inb.getJSONObject(0).getString("protocol"))
         assertEquals("127.0.0.1", inb.getJSONObject(1).getString("listen"))
         assertEquals(10999, inb.getJSONObject(1).getInt("port"))
-        assertEquals("proxy", cfg.getJSONArray("outbounds").getJSONObject(0).getString("tag"))
+        // proxy is the first outbound = the default for anything no rule takes
+        assertEquals("proxy", outs(cfg)[0].getString("tag"))
         val r = rules(cfg)
         assertEquals("dns-out", r[0].getString("outboundTag"))
         assertEquals("53", r[0].getString("port"))
-        val dom = r.first { it.has("domain") }
-        assertEquals("direct", dom.getString("outboundTag"))
-        assertTrue(dom.getJSONArray("domain").strs().containsAll(listOf("geosite:category-ir", "domain:ir", "regexp:\\.ir$")))
-        val ip = r.first { it.has("ip") }
+        val ip = r.first { it.has("ip") && it.getJSONArray("ip").strs().contains("geoip:ir") }
         assertEquals(listOf("geoip:ir", "geoip:private"), ip.getJSONArray("ip").strs())
         assertEquals("direct", ip.getString("outboundTag"))
-        assertEquals("proxy", r.last().getString("outboundTag"))
         assertEquals("IPIfNonMatch", cfg.getJSONObject("routing").getString("domainStrategy"))
+    }
+
+    @Test fun iranianTrafficIsRoutedByIpNotByDomain() {
+        val out = XrayConfig.outbound("vless://u@1.2.3.4:443?security=tls&sni=a.com")
+        for (geo in listOf(true, false)) {
+            val cfg = JSONObject(XrayConfig.full(out, iranDirect = true, socksPort = 10999, geo = geo))
+            val r = rules(cfg)
+            // no routing rule looks at domain names at all (no .ir, geosite:ir, category-ir, regexp)
+            assertNull(r.firstOrNull { it.has("domain") })
+            val routing = cfg.getJSONObject("routing").toString()
+            for (bad in listOf("domain:ir", "geosite:", "category-ir", "regexp:", "\\\\.ir")) assertFalse(bad, routing.contains(bad))
+            // no catch-all rule: with IPIfNonMatch it would match before any domain gets resolved for geoip
+            assertNull(r.firstOrNull { it.has("network") })
+            assertTrue(r.all { it.has("inboundTag") || it.has("ip") || it.has("domain") })
+            assertEquals("direct", r.last().getString("outboundTag"))
+        }
+    }
+
+    @Test fun dnsIranianNamesLocalForeignThroughTunnel() {
+        val out = XrayConfig.outbound("vless://u@1.2.3.4:443?security=tls&sni=a.com")
+        val cfg = JSONObject(XrayConfig.full(out, iranDirect = true, socksPort = 10999, localDns = listOf("192.168.1.1")))
+        val dns = cfg.getJSONObject("dns")
+        assertEquals("dns-remote", dns.getString("tag"))
+        assertEquals("UseIPv4", dns.getString("queryStrategy"))
+        val sv = dnsServers(cfg)
+        val ir = sv.filterIsInstance<JSONObject>().single()
+        assertEquals("192.168.1.1", ir.getString("address"))
+        assertEquals("dns-ir", ir.getString("tag"))
+        assertTrue(ir.getBoolean("skipFallback")) // foreign names never fall back to the Iranian resolver
+        assertEquals(listOf("domain:ir", "geosite:category-ir"), ir.getJSONArray("domains").strs())
+        assertEquals(listOf("10.10.34.0/24"), ir.getJSONArray("unexpectedIPs").strs())
+        assertEquals(listOf("1.1.1.1", "8.8.8.8"), sv.filterIsInstance<String>())
+        val r = rules(cfg)
+        val remote = r.first { it.has("inboundTag") && it.getJSONArray("inboundTag").strs() == listOf("dns-remote") }
+        assertEquals("proxy", remote.getString("outboundTag"))
+        val local = r.first { it.has("inboundTag") && it.getJSONArray("inboundTag").strs() == listOf("dns-ir") }
+        assertEquals("direct", local.getString("outboundTag"))
+        // the remote-DNS rule comes before anything the user can send direct
+        assertTrue(r.indexOf(remote) < r.indexOfFirst { it.has("ip") })
+        // direct connections resolve through Xray's DNS (so .ir via the Iranian resolver)
+        assertEquals("UseIPv4", outs(cfg).first { it.getString("tag") == "direct" }.getJSONObject("streamSettings").getJSONObject("sockopt").getString("domainStrategy"))
+        // without geo files only .ir names go to the local resolver
+        val nogeo = JSONObject(XrayConfig.full(out, iranDirect = true, socksPort = 10999, geo = false))
+        val irNoGeo = dnsServers(nogeo).filterIsInstance<JSONObject>()
+        assertEquals(XrayConfig.IR_FALLBACK_DNS, irNoGeo.map { it.getString("address") })
+        assertTrue(irNoGeo.all { it.getJSONArray("domains").strs() == listOf("domain:ir") })
+    }
+
+    @Test fun localDnsPicksIranianResolvers() {
+        assertEquals(listOf("192.168.1.1", "5.200.200.200"), XrayConfig.localDns(listOf("192.168.1.1", "5.200.200.200", "5.200.200.201")))
+        assertEquals(XrayConfig.IR_FALLBACK_DNS, XrayConfig.localDns(listOf("8.8.8.8", "1.1.1.1")))
+        assertEquals(XrayConfig.IR_FALLBACK_DNS, XrayConfig.localDns(emptyList()))
+        assertEquals(listOf("10.0.0.1"), XrayConfig.localDns(listOf("10.89.0.2", "127.0.0.1", "10.0.0.1", "fe80::1")))
+    }
+
+    @Test fun overridesOrderAlwaysVpnWins() {
+        val out = XrayConfig.outbound("vless://u@1.2.3.4:443?security=tls&sni=a.com")
+        val ov = XrayConfig.Overrides.of(
+            alwaysVpn = "panel.example.ir\nhttps://shop.example.ir/login\n5.160.0.0/16\n# comment\n",
+            alwaysDirect = "*.bank.com\n203.0.113.7\nnot a domain!",
+        )
+        assertEquals(listOf("not a domain!"), ov.alwaysDirect.bad)
+        val cfg = JSONObject(XrayConfig.full(out, iranDirect = true, socksPort = 10999, overrides = ov))
+        val r = rules(cfg)
+        val vpnDom = ruleIndex(r, "domain", "domain:panel.example.ir")
+        val vpnIp = ruleIndex(r, "ip", "5.160.0.0/16")
+        val dirDom = ruleIndex(r, "domain", "domain:bank.com")
+        val dirIp = ruleIndex(r, "ip", "203.0.113.7")
+        val geoIr = ruleIndex(r, "ip", "geoip:ir")
+        assertEquals(listOf("domain:panel.example.ir", "domain:shop.example.ir"), r[vpnDom].getJSONArray("domain").strs())
+        assertEquals("proxy", r[vpnDom].getString("outboundTag")); assertEquals("proxy", r[vpnIp].getString("outboundTag"))
+        assertEquals("direct", r[dirDom].getString("outboundTag")); assertEquals("direct", r[dirIp].getString("outboundTag"))
+        // always-VPN before always-direct before geoip:ir
+        assertTrue(vpnDom < dirDom && vpnIp < dirDom && dirDom < geoIr && dirIp < geoIr && vpnIp < geoIr)
+        // DNS: always-VPN names through the tunnel first, always-direct names via the Iranian resolver
+        val sv = dnsServers(cfg).filterIsInstance<JSONObject>()
+        assertEquals("1.1.1.1", sv[0].getString("address"))
+        assertFalse(sv[0].has("tag")) // inherits dns-remote -> proxy
+        assertTrue(sv[0].getJSONArray("domains").strs().contains("domain:panel.example.ir"))
+        assertTrue(sv.drop(1).all { it.getString("tag") == "dns-ir" && it.getJSONArray("domains").strs().contains("domain:bank.com") })
+    }
+
+    @Test fun overridesWithIranDirectOff() {
+        val out = XrayConfig.outbound("trojan://p@1.2.3.4:443")
+        val plain = JSONObject(XrayConfig.full(out, iranDirect = false, socksPort = 10808))
+        assertEquals("AsIs", plain.getJSONObject("routing").getString("domainStrategy"))
+        assertTrue(dnsServers(plain).all { it is String }) // nothing asked outside the tunnel
+        val ov = XrayConfig.Overrides.of("", "local.example.com\n198.51.100.0/24")
+        val cfg = JSONObject(XrayConfig.full(out, iranDirect = false, socksPort = 10808, overrides = ov))
+        val r = rules(cfg)
+        assertEquals("IPIfNonMatch", cfg.getJSONObject("routing").getString("domainStrategy"))
+        assertEquals("direct", r[ruleIndex(r, "domain", "domain:local.example.com")].getString("outboundTag"))
+        assertEquals("direct", r[ruleIndex(r, "ip", "198.51.100.0/24")].getString("outboundTag"))
+        assertFalse(cfg.toString().contains("geoip:ir"))
+        val ir = dnsServers(cfg).filterIsInstance<JSONObject>()
+        assertTrue(ir.isNotEmpty() && ir.all { it.getJSONArray("domains").strs() == listOf("domain:local.example.com") })
+    }
+
+    @Test fun parseUserList() {
+        val l = XrayConfig.parseList(
+            "Panel.Example.IR\n.cdn.example.com\nhttp://a.example.org:8080/x?y=1\n1.2.3.4\n10.0.0.0/8\n2001:db8::/32\n" +
+                "geoip:cloudflare\nfull:exact.example.com\nkeyword:tracker\nregexp:^ads\\d+\\.\nایران.ir\n1.2.3.4/40\n-bad.com\n\n  # just a comment"
+        )
+        assertEquals(
+            listOf("domain:panel.example.ir", "domain:cdn.example.com", "domain:a.example.org", "full:exact.example.com",
+                "keyword:tracker", "regexp:^ads\\d+\\.", "domain:xn--mgba3a4f16a.ir"), l.domains
+        )
+        assertEquals(listOf("1.2.3.4", "10.0.0.0/8", "2001:db8::/32", "geoip:cloudflare"), l.ips)
+        assertEquals(listOf("1.2.3.4/40", "-bad.com"), l.bad)
+        assertTrue(XrayConfig.parseList("  \n# x\n").isEmpty)
     }
 
     @Test fun fullConfigEverythingProxied() {
@@ -229,21 +341,18 @@ class XrayConfigTest {
 
     @Test fun fullConfigWithoutGeoFiles() {
         val out = XrayConfig.outbound("vless://u@1.2.3.4:443?security=tls&sni=a.com")
+        val ov = XrayConfig.Overrides.of("geoip:cloudflare\ngeosite:google\nvpn.example.com", "1.2.3.4")
         for (iran in listOf(true, false)) {
-            val text = XrayConfig.full(out, iranDirect = iran, socksPort = 10999, geo = false)
+            val text = XrayConfig.full(out, iranDirect = iran, socksPort = 10999, geo = false, overrides = ov)
             // nothing that makes Xray open geoip.dat or geosite.dat
             assertFalse(text.contains("geosite:"))
             assertFalse(text.contains("geoip:"))
             val r = rules(JSONObject(text))
-            val ip = r.first { it.has("ip") }
+            val ip = r.last()
             assertEquals("direct", ip.getString("outboundTag"))
             assertTrue(ip.getJSONArray("ip").strs().containsAll(listOf("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "fc00::/7")))
-            assertEquals("proxy", r.last().getString("outboundTag"))
-            if (iran) {
-                val dom = r.first { it.has("domain") }
-                assertEquals("direct", dom.getString("outboundTag"))
-                assertTrue(dom.getJSONArray("domain").strs().contains("regexp:\\.ir$"))
-            } else assertNull(r.firstOrNull { it.has("domain") })
+            assertEquals("proxy", r[ruleIndex(r, "domain", "domain:vpn.example.com")].getString("outboundTag"))
+            assertEquals("direct", r[ruleIndex(r, "ip", "1.2.3.4")].getString("outboundTag"))
         }
         assertTrue(XrayConfig.isGeoError("common/geodata: failed to open geosite.dat > stat /data/user/0/app.xo.client/app_xray/geosite.dat: no such file or directory"))
         assertFalse(XrayConfig.isGeoError("dial tcp: i/o timeout"))

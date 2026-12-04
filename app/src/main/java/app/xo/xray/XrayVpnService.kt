@@ -7,11 +7,14 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import app.xo.MainActivity
 import app.xo.R
+import app.xo.XoApp
 import app.xo.dns.Saved
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +27,7 @@ import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
 import java.io.File
+import java.net.Inet4Address
 import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -82,7 +86,7 @@ class XrayVpnService : VpnService() {
             -1
         }
 
-        private const val NO_GEO = "فایل‌های geo پیدا نشد؛ فقط دامنه‌های .ir و شبکه‌ی داخلی مستقیم می‌روند"
+        private const val NO_GEO = "فایل‌های geo پیدا نشد؛ فقط شبکه‌ی داخلی (و فهرست «همیشه مستقیم») مستقیم می‌رود"
         const val DELAY_URL = "https://www.gstatic.com/generate_204"
 
         /**
@@ -193,7 +197,23 @@ class XrayVpnService : VpnService() {
             try {
                 val geo = prepareGeo(this@XrayVpnService)
                 initEnv(this@XrayVpnService)
+                // read before the TUN is up: the phone network's own resolvers answer Iranian names
+                val localDns = XrayConfig.localDns(networkDns())
+                val store = try { (application as XoApp).store } catch (_: Throwable) { null }
+                val st = store?.state?.value
+                val ov = try {
+                    if (st != null) XrayConfig.Overrides.of(st.alwaysVpn, st.alwaysDirect) else XrayConfig.Overrides()
+                } catch (_: Throwable) { XrayConfig.Overrides() }
+                // 0.4.4: learned Iranian sites go to the Iranian resolver; new ones are learned from the tunnel's answers
+                val now = System.currentTimeMillis()
+                if (store != null && st != null) LearnedIr.prune(st.learnedIr, now).let { p -> if (p !== st.learnedIr) store.editLearned { LearnedIr.prune(it, now) } }
+                val learnOn = st != null && st.learnIr && iranDirect && geo
+                val learned = if (learnOn) LearnedIr.forConfig(store!!.state.value.learnedIr, now, ov) else emptyList()
+                val irSet = if (learnOn) GeoIp.load(File(assetDir(this@XrayVpnService), "geoip.dat")) else null
+                val log = if (irSet != null && irSet.size > 0) File(noBackupFilesDir, "xray-dns.log").also { it.delete() } else null
                 val port = freePort()
+                fun cfg(g: Boolean) = XrayConfig.full(org.json.JSONObject(outbound), iranDirect, port, geo = g, overrides = ov, localDns = localDns,
+                    learned = if (g) learned else emptyList(), accessLog = if (g) log?.absolutePath else null)
                 val b = Builder().setSession("X1 · $name")
                     .setMtu(1500)
                     .addAddress("10.89.0.1", 30)
@@ -212,16 +232,22 @@ class XrayVpnService : VpnService() {
                 val c = controller ?: Libv2ray.newCoreController(callback).also { controller = it }
                 var note = ""
                 try {
-                    c.startLoop(XrayConfig.full(org.json.JSONObject(outbound), iranDirect, port, geo = geo), fd.fd)
+                    c.startLoop(cfg(geo), fd.fd)
                 } catch (e: Throwable) {
                     // the geo files are still missing or unreadable: start without the geo rules rather than not at all
                     if (!geo || !XrayConfig.isGeoError(e.message)) throw e
-                    c.startLoop(XrayConfig.full(org.json.JSONObject(outbound), iranDirect, port, geo = false), fd.fd)
+                    c.startLoop(cfg(false), fd.fd)
                     if (iranDirect) note = NO_GEO
                 }
                 if (!geo && iranDirect) note = NO_GEO
                 if (!c.isRunning) throw Exception("موتور Xray روشن نشد")
                 status.update { it.copy(on = true, starting = false, socksPort = port, note = note) }
+                if (log != null && irSet != null && store != null && note.isEmpty()) {
+                    val lc = LearnedIr.Ctx(XrayConfig.REMOTE_DNS.toSet(), localDns.toSet(), irSet, ov)
+                    learner = { drain(log, store, lc) }
+                    // battery-light: one small file read a minute
+                    sc.launch { while (true) { kotlinx.coroutines.delay(60_000); learner?.invoke() } }
+                }
             } catch (e: Throwable) {
                 val msg = e.message ?: e.javaClass.simpleName
                 stopCore()
@@ -231,10 +257,46 @@ class XrayVpnService : VpnService() {
         }
     }
 
+    /** IPv4 DNS servers of the non-VPN networks (default network first). Empty when unknown. */
+    private fun networkDns(): List<String> = try {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        @Suppress("DEPRECATION") val all = cm.allNetworks.toList()
+        val nets = (listOfNotNull(cm.activeNetwork) + all).distinct().filter { n ->
+            val c = cm.getNetworkCapabilities(n)
+            c != null && !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
+        nets.flatMap { cm.getLinkProperties(it)?.dnsServers ?: emptyList() }
+            .filterIsInstance<Inet4Address>().mapNotNull { it.hostAddress }
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    /** Last read of the DNS log before the core stops (0.4.4). */
+    @Volatile private var learner: (() -> Unit)? = null
+
+    /** Reads and empties Xray's DNS log, then updates the learned Iranian sites. */
+    private fun drain(log: File, store: app.xo.data.Store, ctx: LearnedIr.Ctx) = synchronized(this) {
+        val text = try {
+            if (log.length() == 0L) return@synchronized
+            java.io.RandomAccessFile(log, "rw").use { f ->
+                // Xray appends (O_APPEND), so emptying the file is safe while it runs
+                val n = f.length().coerceAtMost(4L shl 20).toInt()
+                val b = ByteArray(n); f.readFully(b); f.setLength(0); String(b)
+            }
+        } catch (_: Throwable) { return@synchronized }
+        val answers = text.lineSequence().filter { it.contains(" -> [") }.mapNotNull { LearnedIr.parse(it) }.distinct().toList()
+        if (answers.isEmpty() || !store.state.value.learnIr) return@synchronized
+        val now = System.currentTimeMillis()
+        val cur = store.state.value.learnedIr
+        if (LearnedIr.observe(cur, answers, ctx, now) !== cur) store.editLearned { LearnedIr.observe(it, answers, ctx, now) }
+    }
+
     private fun stopCore() {
+        learner?.let { l -> learner = null; try { l() } catch (_: Throwable) {} }
         try { controller?.let { if (it.isRunning) it.stopLoop() } } catch (_: Throwable) {}
         try { tun?.close() } catch (_: Exception) {}
         tun = null
+        try { File(noBackupFilesDir, "xray-dns.log").delete() } catch (_: Throwable) {}
     }
 
     private fun foreground(name: String) {

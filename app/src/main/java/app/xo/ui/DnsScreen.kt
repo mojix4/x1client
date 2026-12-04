@@ -381,7 +381,8 @@ fun RibbonCard(vm: Vm, r: Ribbon, selected: String, onSelect: (Cfg) -> Unit, acc
                             }
                             if (isEntry) Chip("ورودی", accent)
                             if (!usable) Chip("ناسازگار", Xo.Dim)
-                            vm.pings[c.id]?.let { Spacer(Modifier.width(8.dp)); PingBadge(it) }
+                            Spacer(Modifier.width(6.dp))
+                            PingChip(vm.pings[c.id]) { vm.pingOne(c, vpn) }
                         }
                     }
                     if (r.sub.isBlank()) {
@@ -513,6 +514,21 @@ fun SmallBtn(text: String, color: androidx.compose.ui.graphics.Color = LocalAcce
     )
 }
 
+/**
+ * 0.4.4: a config's ping chip you can tap to test just that one again. Never
+ * tested yet ([ms] null): a faint "پینگ" in the same place does the same.
+ */
+@Composable
+fun PingChip(ms: Int?, onTap: () -> Unit) {
+    Box(
+        Modifier.clip(RoundedCornerShape(50)).clickable(enabled = ms != app.xo.ui.Vm.TESTING, onClick = onTap)
+            .padding(horizontal = 2.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        if (ms == null) Chip("پینگ", Xo.Dim) else PingBadge(ms)
+    }
+}
+
 /** Green when fast, gold when slow, red when no answer. */
 @Composable
 fun PingBadge(ms: Int) {
@@ -557,8 +573,7 @@ fun MiniPower(vm: Vm) {
         ms = if (on) vm.liveMs else sel?.let { vm.pings[it.second.id] },
         onPing = {
             if (on) vm.liveTick++ else sel?.let { s ->
-                vm.pings[s.second.id] = Vm.TESTING; vm.pingTab[s.second.id] = 0
-                vm.launch { vm.pings[s.second.id] = app.xo.data.Pinger.one(app.xo.data.Pinger.target(s.second)) }
+                vm.pingOne(s.second, vpn = false)
             }
         },
         onToggle = { if (on) vm.stopDns() else vm.startDns(tcp, auto) },
