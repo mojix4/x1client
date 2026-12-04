@@ -37,7 +37,7 @@ jobs:
       - name: Version
         id: v
         run: |
-          $v = "0.1.1"
+          $v = "0.1.2"
           if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -match '^win-v(\d+\.\d+\.\d+)$') { $v = $Matches[1] }
           "version=$v" >> $env:GITHUB_OUTPUT
 
