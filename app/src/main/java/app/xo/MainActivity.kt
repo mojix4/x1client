@@ -69,7 +69,7 @@ import app.xo.ui.XoTheme
 import app.xo.wg.Wg
 import app.xo.dns.Saved
 import app.xo.xray.XrayConfig
-import app.xo.xray.XrayVpnService
+import app.xo.xray.Xray
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -117,7 +117,7 @@ class MainActivity : ComponentActivity() {
     /** Turns everything off (settings go back) and closes the app. */
     private fun exitAll() {
         vm.safe { DnsVpnService.stop(this) }
-        vm.safe { XrayVpnService.stop(this) }
+        vm.safe { Xray.stop(this) }
         lifecycleScope.launch { try { vm.wg.down() } catch (_: Throwable) {}; finishAndRemoveTask() }
     }
 
@@ -130,9 +130,10 @@ class MainActivity : ComponentActivity() {
 
         override fun launch(block: suspend CoroutineScope.() -> Unit) { lifecycleScope.launch(onError, block = block) }
 
-        override fun realDelay(c: Cfg): Int {
+        override suspend fun realDelay(c: Cfg): Int {
             val out = try { XrayConfig.outbound(c.raw) } catch (_: Exception) { return Int.MIN_VALUE }
-            return XrayVpnService.realDelay(this@MainActivity, out)
+            // 0.4.5: measured in the ":vpn" process; the UI process never loads the Go core
+            return Xray.realDelay(out)
         }
 
         override suspend fun entryIp(c: Cfg): String? = withContext(Dispatchers.IO) {
@@ -169,7 +170,7 @@ class MainActivity : ComponentActivity() {
                 if (c.id != first.id) { store.select(c.id); toast("«${first.name}» جواب نداد؛ وصل شد به «${c.name}»") }
                 if (wg.status.value.upId.isNotEmpty()) wg.down()
                 withVpn {
-                    XrayVpnService.stop(this@MainActivity)
+                    Xray.stop(this@MainActivity)
                     DnsVpnService.start(this@MainActivity, ip, c.key, "${r.name} · ${c.name}", r.hours, tcp)
                     dnsBusy = false
                 }
@@ -210,7 +211,7 @@ class MainActivity : ComponentActivity() {
                 toast("خودکار: «${c.name}» · ${p.third}ms")
                 if (wg.status.value.upId.isNotEmpty()) wg.down()
                 withVpn {
-                    XrayVpnService.stop(this@MainActivity)
+                    Xray.stop(this@MainActivity)
                     DnsVpnService.start(this@MainActivity, p.second, c.key, "${r.name} · ${c.name}", r.hours, tcp)
                     dnsBusy = false
                 }
@@ -223,7 +224,7 @@ class MainActivity : ComponentActivity() {
             Crash.mark(this@MainActivity, "WireGuard connect")
             withVpn {
                 DnsVpnService.stop(this@MainActivity)
-                XrayVpnService.stop(this@MainActivity)
+                Xray.stop(this@MainActivity)
                 launch { wg.up(t) }
             }
         }
@@ -245,7 +246,10 @@ class MainActivity : ComponentActivity() {
         /** Starts Xray on [cfgId]; DNS and WireGuard go off first (one tunnel at a time). */
         private fun connectVpn(cfgId: String) = safe {
             Crash.mark(this@MainActivity, "VPN connect")
-            val (r, c) = store.cfg(cfgId) ?: run { toast("اول از ساب‌ها یک کانفیگ انتخاب کنید"); return@safe }
+            // 0.4.5: the config is gone (deleted, or the sub changed): pick one instead of asking
+            val (r, c) = store.cfg(cfgId) ?: autoPick(vpn = true)?.let { p ->
+                store.selectVpn(p.id); toast("انتخاب خودکار: «${p.name}»"); store.cfg(p.id)
+            } ?: run { toast("هنوز ساب یا کانفیگی اضافه نکرده‌اید"); return@safe }
             val out = try {
                 XrayConfig.outbound(c.raw).toString()
             } catch (e: Exception) {
@@ -256,7 +260,7 @@ class MainActivity : ComponentActivity() {
                 if (wg.status.value.upId.isNotEmpty()) wg.down()
                 if (DnsVpnService.status.value.on || DnsVpnService.status.value.starting) DnsVpnService.stop(this@MainActivity)
                 withVpn {
-                    XrayVpnService.start(this@MainActivity, c.id, "${r.name} · ${c.name}", c.host, out, iranDirect)
+                    Xray.start(this@MainActivity, c.id, "${r.name} · ${c.name}", c.host, out, iranDirect)
                     vpnBusy = false
                 }
             }
@@ -264,13 +268,13 @@ class MainActivity : ComponentActivity() {
 
         override fun stopVpn() = safe {
             vpnBusy = false
-            XrayVpnService.stop(this@MainActivity)
+            Xray.stop(this@MainActivity)
         }
 
         override fun changeIranDirect(on: Boolean) {
             iranDirect = on
             Saved.prefs(this@MainActivity).edit().putBoolean("iran_direct", on).apply()
-            val xs = XrayVpnService.status.value
+            val xs = Xray.status.value
             if (xs.on || xs.starting) {
                 // reconnect with the new routing, on the config that is connected now
                 connectVpn(if (store.cfg(xs.cfgId) != null) xs.cfgId else store.state.value.vpnSelected)
@@ -280,7 +284,7 @@ class MainActivity : ComponentActivity() {
 
         override fun changeOverrides(alwaysVpn: String, alwaysDirect: String) {
             store.setOverrides(alwaysVpn, alwaysDirect)
-            val xs = XrayVpnService.status.value
+            val xs = Xray.status.value
             if (xs.on || xs.starting) {
                 connectVpn(if (store.cfg(xs.cfgId) != null) xs.cfgId else store.state.value.vpnSelected)
                 toast("استثناها ذخیره شد؛ VPN دوباره وصل می‌شود")
@@ -289,7 +293,7 @@ class MainActivity : ComponentActivity() {
 
         override fun changeLearnIr(on: Boolean) {
             store.setLearnIr(on)
-            val xs = XrayVpnService.status.value
+            val xs = Xray.status.value
             if (xs.on || xs.starting) {
                 connectVpn(if (store.cfg(xs.cfgId) != null) xs.cfgId else store.state.value.vpnSelected)
                 toast(if (on) "یادگیری خودکار روشن شد؛ VPN دوباره وصل می‌شود" else "یادگیری خودکار خاموش شد؛ VPN دوباره وصل می‌شود")
@@ -298,9 +302,10 @@ class MainActivity : ComponentActivity() {
 
         override fun clearLearned() {
             store.clearLearned()
+            Xray.dropLearned()
             // answers of this session not read yet must not bring them back on the reconnect
             try { java.io.File(noBackupFilesDir, "xray-dns.log").takeIf { it.exists() }?.let { f -> java.io.RandomAccessFile(f, "rw").use { it.setLength(0) } } } catch (_: Throwable) {}
-            val xs = XrayVpnService.status.value
+            val xs = Xray.status.value
             if (xs.on || xs.starting) {
                 connectVpn(if (store.cfg(xs.cfgId) != null) xs.cfgId else store.state.value.vpnSelected)
                 toast("سایت‌های یادگرفته پاک شد؛ VPN دوباره وصل می‌شود")
@@ -354,7 +359,7 @@ private fun Root(vm: Vm, crash: String?, onExit: () -> Unit) {
                 }
             }
             val dns by DnsVpnService.status.collectAsState()
-            val xs by XrayVpnService.status.collectAsState()
+            val xs by Xray.status.collectAsState()
             val ws by vm.wg.status.collectAsState()
             XoTabBar(vm.tab, listOf(dns.on, xs.on, ws.upId.isNotEmpty())) { vm.tab = it }
             Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(top = 18.dp, bottom = 110.dp)) {

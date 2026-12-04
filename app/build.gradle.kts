@@ -13,8 +13,8 @@ android {
         applicationId = "app.xo.client"
         minSdk = 24
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.4.4"
+        versionCode = 11
+        versionName = "0.4.5"
         // phones only: the Xray and WireGuard native libraries are ~35 MB per ABI
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }

@@ -2,6 +2,7 @@ package app.xo.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -42,7 +43,7 @@ import kotlinx.coroutines.withContext
 fun SettingsSheet(vm: Vm, onClose: () -> Unit) {
     val ctx = LocalContext.current
     var core by remember { mutableStateOf("") }
-    LaunchedEffect(Unit) { core = withContext(Dispatchers.IO) { app.xo.xray.XrayVpnService.version() } }
+    LaunchedEffect(Unit) { core = withContext(Dispatchers.IO) { app.xo.xray.Xray.version(ctx) } }
     val app = remember {
         try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "" } catch (_: Exception) { "" }
     }
@@ -54,7 +55,15 @@ fun SettingsSheet(vm: Vm, onClose: () -> Unit) {
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding()
                 .padding(horizontal = 20.dp).padding(bottom = 18.dp).navigationBarsPadding()
         ) {
-            Text("تنظیمات", fontWeight = FontWeight.Bold, fontSize = 19.sp, color = Xo.Ink)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("تنظیمات", fontWeight = FontWeight.Bold, fontSize = 19.sp, color = Xo.Ink, modifier = Modifier.weight(1f))
+                // 0.4.5: a clear way back besides the phone's Back (same as Windows 0.1.3)
+                androidx.compose.foundation.layout.Box(
+                    Modifier.clip(RoundedCornerShape(50)).background(Xo.Card2).border(1.dp, Xo.Line, RoundedCornerShape(50))
+                        .clickable(onClick = onClose).padding(horizontal = 14.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.Center,
+                ) { Text("✕  بستن", color = Xo.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium) }
+            }
             Gap(16)
             Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Xo.Card2)

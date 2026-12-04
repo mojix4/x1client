@@ -41,16 +41,23 @@
             </intent-filter>
         </service>
 
-        <!-- full VPN on Xray-core (libv2ray.aar) -->
+        <!-- full VPN on Xray-core (libv2ray.aar), in its own process (0.4.5): a native crash
+             of the Go core then cannot take the UI down. XrayCtl is the UI's line into it. -->
         <service
             android:name=".xray.XrayVpnService"
             android:exported="false"
+            android:process=":vpn"
             android:foregroundServiceType="systemExempted"
             android:permission="android.permission.BIND_VPN_SERVICE">
             <intent-filter>
                 <action android:name="android.net.VpnService" />
             </intent-filter>
         </service>
+
+        <service
+            android:name=".xray.XrayCtl"
+            android:exported="false"
+            android:process=":vpn" />
 
         <!-- WireGuard (wireguard-go) lives in its own process: two Go runtimes
              (libv2ray + wireguard-go) in one process crash natively -->

@@ -22,8 +22,8 @@ abstract class Vm {
     abstract val wg: Wg
     var dnsBusy by mutableStateOf(false)
     var vpnBusy by mutableStateOf(false)
-    /** 0 DNS, 1 VPN, 2 WireGuard */
-    var tab by mutableIntStateOf(0)
+    /** 0 DNS, 1 VPN, 2 WireGuard; 0.4.5: the app opens on the VPN tab */
+    var tab by mutableIntStateOf(1)
     var settingsOpen by mutableStateOf(false)
     /** Settings: Iranian sites skip the VPN (Xray routing). */
     var iranDirect by mutableStateOf(true)
@@ -36,9 +36,9 @@ abstract class Vm {
     abstract fun launch(block: suspend CoroutineScope.() -> Unit)
     /**
      * v2rayNG-style real delay of a config (ms), -1 when it fails, or
-     * Int.MIN_VALUE when Xray cannot run this link. Blocking.
+     * Int.MIN_VALUE when Xray cannot run this link. Measured in the ":vpn" process (0.4.5).
      */
-    abstract fun realDelay(c: Cfg): Int
+    abstract suspend fun realDelay(c: Cfg): Int
 
     /** Runs a UI action; an exception becomes a message instead of a crash. */
     fun safe(block: () -> Unit) {
@@ -134,14 +134,12 @@ abstract class Vm {
     fun autoPick(vpn: Boolean): Cfg? {
         val all = store.state.value.ribbons.flatMap { it.configs }
             .filter { !vpn || app.xo.xray.XrayConfig.problem(it.raw) == null }
-        val tab = if (vpn) 1 else 0
-        return all.filter { pingTab[it.id] == tab && (pings[it.id] ?: -1) >= 0 }.minByOrNull { pings[it.id]!! }
-            ?: all.firstOrNull()
+        return app.xo.data.AutoPick.pick(all, if (vpn) 1 else 0, { pings[it] }, { pingTab[it] })
     }
 
     /** The VPN tab's ping of one config (real delay; a link Xray cannot run gets the plain server ping). */
     suspend fun pingVpn(c: Cfg): Int {
-        val ms = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { realDelay(c) }
+        val ms = realDelay(c)
         return if (ms == Int.MIN_VALUE) Pinger.one(Pinger.target(c)) else ms
     }
 

@@ -215,30 +215,7 @@ class Store(ctx: Context) {
 
     private fun newId() = UUID.randomUUID().toString().take(12)
 
-    private fun load(): State = try {
-        val j = JSONObject(file.readText())
-        State(
-            ribbons = j.optJSONArray("ribbons").objs().map { r ->
-                Ribbon(r.getString("id"), r.getString("name"), r.optString("sub"),
-                    r.optJSONArray("configs").objs().map { c ->
-                        Cfg(c.getString("id"), c.getString("name"), c.optString("kind"), c.optString("host"), c.optInt("port"),
-                            c.optString("key"), c.optString("raw"))
-                    },
-                    r.optJSONArray("entries").strs(), r.optInt("hours"), r.optJSONArray("wg").strs(), r.optLong("updated"))
-            },
-            tunnels = j.optJSONArray("tunnels").objs().map { WgTun(it.getString("id"), it.getString("name"), it.getString("conf"), it.optString("ribbon")) },
-            selected = j.optString("selected"),
-            vpnSelected = j.optString("vpnSelected"),
-            alwaysVpn = j.optString("alwaysVpn"),
-            alwaysDirect = j.optString("alwaysDirect"),
-            learnIr = j.optBoolean("learnIr", true),
-            learnedIr = j.optJSONArray("learnedIr").objs().mapNotNull { o ->
-                o.optString("h").takeIf { it.isNotEmpty() }?.let { app.xo.xray.LearnedSite(it, o.optLong("t"), o.optLong("u", o.optLong("t"))) }
-            },
-        )
-    } catch (_: Exception) {
-        State()
-    }
+    private fun load(): State = read(file)
 
     private fun save(s: State) {
         val j = JSONObject()
@@ -263,6 +240,35 @@ class Store(ctx: Context) {
     }
 
     companion object {
+        /**
+         * Reads xo.json without keeping or writing it (0.4.5: the ":vpn" process
+         * reads the routing settings and learned sites this way; only the UI writes).
+         */
+        fun read(file: File): State = try {
+            val j = JSONObject(file.readText())
+            State(
+                ribbons = j.optJSONArray("ribbons").objs().map { r ->
+                    Ribbon(r.getString("id"), r.getString("name"), r.optString("sub"),
+                        r.optJSONArray("configs").objs().map { c ->
+                            Cfg(c.getString("id"), c.getString("name"), c.optString("kind"), c.optString("host"), c.optInt("port"),
+                                c.optString("key"), c.optString("raw"))
+                        },
+                        r.optJSONArray("entries").strs(), r.optInt("hours"), r.optJSONArray("wg").strs(), r.optLong("updated"))
+                },
+                tunnels = j.optJSONArray("tunnels").objs().map { WgTun(it.getString("id"), it.getString("name"), it.getString("conf"), it.optString("ribbon")) },
+                selected = j.optString("selected"),
+                vpnSelected = j.optString("vpnSelected"),
+                alwaysVpn = j.optString("alwaysVpn"),
+                alwaysDirect = j.optString("alwaysDirect"),
+                learnIr = j.optBoolean("learnIr", true),
+                learnedIr = j.optJSONArray("learnedIr").objs().mapNotNull { o ->
+                    o.optString("h").takeIf { it.isNotEmpty() }?.let { app.xo.xray.LearnedSite(it, o.optLong("t"), o.optLong("u", o.optLong("t"))) }
+                },
+            )
+        } catch (_: Exception) {
+            State()
+        }
+
         /** Resolves a config host to an IPv4 address (before the DNS mode is on). */
         fun resolve4(host: String): String? = try {
             InetAddress.getAllByName(host).firstOrNull { it.address.size == 4 }?.hostAddress

@@ -14,14 +14,11 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import app.xo.MainActivity
 import app.xo.R
-import app.xo.XoApp
-import app.xo.dns.Saved
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
@@ -31,52 +28,30 @@ import java.net.Inet4Address
 import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicBoolean
 
-data class XrayStatus(
-    val on: Boolean = false,
-    val starting: Boolean = false,
-    val cfgId: String = "",
-    val cfgName: String = "",
-    val server: String = "",
-    val socksPort: Int = 0,
-    val iranDirect: Boolean = true,
-    val note: String = "",
-)
-
 /**
  * Full VPN on Xray-core (2dust's AndroidLibXrayLite). The VpnService makes a
  * TUN for all IPv4/IPv6 traffic and hands its fd to Xray's own "tun" inbound
  * (CoreController.startLoop(config, fd), the same way v2rayNG runs its
  * xray-tun mode). This app is left out of the TUN, so Xray's own sockets to
  * the server go straight out instead of looping back in.
+ *
+ * 0.4.5: runs in its own ":vpn" process (see the manifest), like WireGuard in
+ * ":wg". A native crash of the Go core (libgojni) then takes down only this
+ * process, not the UI. The UI never touches this class's state: it gets the
+ * status by broadcast ([XrayIpc.ACTION_STATUS]) and the status file, and asks
+ * for pings through [XrayCtl]. Settings and learned sites are read from
+ * xo.json (read-only); newly learned sites go back through [XrayIpc.PENDING_FILE].
  */
 class XrayVpnService : VpnService() {
     companion object {
         const val ACTION_START = "app.xo.xray.START"
         const val ACTION_STOP = "app.xo.xray.STOP"
         private const val NOTIF_ID = 8
+        /** This process's copy; the UI's is [Xray.status]. */
         val status = MutableStateFlow(XrayStatus())
 
         @Volatile private var controller: CoreController? = null
         private val envReady = AtomicBoolean(false)
-
-        /** [outbound] is the proxy outbound JSON from [XrayConfig.outbound]. */
-        fun start(ctx: Context, cfgId: String, name: String, server: String, outbound: String, iranDirect: Boolean) {
-            ctx.startService(
-                Intent(ctx, XrayVpnService::class.java).setAction(ACTION_START)
-                    .putExtra("id", cfgId).putExtra("name", name).putExtra("server", server)
-                    .putExtra("outbound", outbound).putExtra("iran", iranDirect)
-            )
-        }
-
-        fun stop(ctx: Context) {
-            if (!status.value.on && !status.value.starting) return
-            try {
-                ctx.startService(Intent(ctx, XrayVpnService::class.java).setAction(ACTION_STOP))
-            } catch (_: Exception) {
-                // not allowed from the background (Android 8+): nothing is running in this process anyway
-                status.value = XrayStatus()
-            }
-        }
 
         /** Real delay through the running core (ms), or -1. Blocking: call off the main thread. */
         fun measure(): Int = try {
@@ -102,7 +77,7 @@ class XrayVpnService : VpnService() {
             -1
         }
 
-        fun version(): String = try { Libv2ray.checkVersionX() } catch (e: Throwable) { e.message ?: "?" }
+        fun version(ctx: Context): String = try { initEnv(ctx); Libv2ray.checkVersionX() } catch (e: Throwable) { e.message ?: "?" }
 
         /** Xray's asset dir: initCoreEnv points the core here, and geoip.dat/geosite.dat must be real files in it. */
         fun assetDir(ctx: Context): File = ctx.applicationContext.getDir("xray", Context.MODE_PRIVATE)
@@ -114,6 +89,8 @@ class XrayVpnService : VpnService() {
                 if (envReady.get()) return
                 go.Seq.setContext(ctx.applicationContext)
                 Libv2ray.initCoreEnv(assetDir(ctx).absolutePath, "")
+                // 0.4.5: loading the Go library pointed stderr at logcat; point it back at our file
+                app.xo.Crash.captureStderr(ctx, fresh = false)
                 envReady.set(true)
             }
         }
@@ -154,6 +131,15 @@ class XrayVpnService : VpnService() {
         private fun freePort(): Int = try { ServerSocket(0).use { it.localPort } } catch (_: Exception) { 10808 }
     }
 
+    /** Own preferences file: SharedPreferences are not safe to write from two processes, and "xo" belongs to the UI. */
+    private fun prefs() = getSharedPreferences(XrayIpc.PREFS, MODE_PRIVATE)
+
+    /** Sets this process's status and tells the UI. */
+    private fun set(s: XrayStatus) {
+        status.value = s
+        XrayIpc.publish(this, s)
+    }
+
     private var tun: ParcelFileDescriptor? = null
     private var scope: CoroutineScope? = null
 
@@ -167,7 +153,7 @@ class XrayVpnService : VpnService() {
         when (intent?.action) {
             ACTION_STOP -> { shutdown(); stopSelf(); return START_NOT_STICKY }
             ACTION_START -> {
-                val p = Saved.prefs(this).edit()
+                val p = prefs().edit()
                 p.putString("x_id", intent.getStringExtra("id")).putString("x_name", intent.getStringExtra("name"))
                     .putString("x_server", intent.getStringExtra("server")).putString("x_out", intent.getStringExtra("outbound"))
                     .putBoolean("x_iran", intent.getBooleanExtra("iran", true)).apply()
@@ -178,7 +164,7 @@ class XrayVpnService : VpnService() {
             }
             else -> {
                 // restarted by the system (or always-on VPN): resume the last session
-                val p = Saved.prefs(this)
+                val p = prefs()
                 val out = p.getString("x_out", "") ?: ""
                 if (out.isEmpty()) { stopSelf(); return START_NOT_STICKY }
                 begin(p.getString("x_id", "") ?: "", p.getString("x_name", "") ?: "", p.getString("x_server", "") ?: "", out, p.getBoolean("x_iran", true))
@@ -189,7 +175,7 @@ class XrayVpnService : VpnService() {
 
     private fun begin(id: String, name: String, server: String, outbound: String, iranDirect: Boolean) {
         shutdown()
-        status.value = XrayStatus(starting = true, cfgId = id, cfgName = name, server = server, iranDirect = iranDirect)
+        set(XrayStatus(starting = true, cfgId = id, cfgName = name, server = server, iranDirect = iranDirect))
         foreground(name)
         val sc = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = sc
@@ -199,16 +185,16 @@ class XrayVpnService : VpnService() {
                 initEnv(this@XrayVpnService)
                 // read before the TUN is up: the phone network's own resolvers answer Iranian names
                 val localDns = XrayConfig.localDns(networkDns())
-                val store = try { (application as XoApp).store } catch (_: Throwable) { null }
-                val st = store?.state?.value
-                val ov = try {
-                    if (st != null) XrayConfig.Overrides.of(st.alwaysVpn, st.alwaysDirect) else XrayConfig.Overrides()
-                } catch (_: Throwable) { XrayConfig.Overrides() }
-                // 0.4.4: learned Iranian sites go to the Iranian resolver; new ones are learned from the tunnel's answers
+                // 0.4.5: this process only reads xo.json; the UI owns it
+                val st = app.xo.data.Store.read(File(filesDir, "xo.json"))
+                val ov = try { XrayConfig.Overrides.of(st.alwaysVpn, st.alwaysDirect) } catch (_: Throwable) { XrayConfig.Overrides() }
+                // 0.4.4: learned Iranian sites go to the Iranian resolver; new ones are learned from the tunnel's answers.
+                // Sites learned in an earlier session that the UI has not taken in yet are newer than xo.json.
                 val now = System.currentTimeMillis()
-                if (store != null && st != null) LearnedIr.prune(st.learnedIr, now).let { p -> if (p !== st.learnedIr) store.editLearned { LearnedIr.prune(it, now) } }
-                val learnOn = st != null && st.learnIr && iranDirect && geo
-                val learned = if (learnOn) LearnedIr.forConfig(store!!.state.value.learnedIr, now, ov) else emptyList()
+                val base = XrayIpc.readPending(this@XrayVpnService) ?: st.learnedIr
+                learnedNow = LearnedIr.prune(base, now)
+                val learnOn = st.learnIr && iranDirect && geo
+                val learned = if (learnOn) LearnedIr.forConfig(learnedNow, now, ov) else emptyList()
                 val irSet = if (learnOn) GeoIp.load(File(assetDir(this@XrayVpnService), "geoip.dat")) else null
                 val log = if (irSet != null && irSet.size > 0) File(noBackupFilesDir, "xray-dns.log").also { it.delete() } else null
                 val port = freePort()
@@ -241,17 +227,17 @@ class XrayVpnService : VpnService() {
                 }
                 if (!geo && iranDirect) note = NO_GEO
                 if (!c.isRunning) throw Exception("موتور Xray روشن نشد")
-                status.update { it.copy(on = true, starting = false, socksPort = port, note = note) }
-                if (log != null && irSet != null && store != null && note.isEmpty()) {
+                set(status.value.copy(on = true, starting = false, socksPort = port, note = note))
+                if (log != null && irSet != null && note.isEmpty()) {
                     val lc = LearnedIr.Ctx(XrayConfig.REMOTE_DNS.toSet(), localDns.toSet(), irSet, ov)
-                    learner = { drain(log, store, lc) }
+                    learner = { drain(log, lc) }
                     // battery-light: one small file read a minute
                     sc.launch { while (true) { kotlinx.coroutines.delay(60_000); learner?.invoke() } }
                 }
             } catch (e: Throwable) {
                 val msg = e.message ?: e.javaClass.simpleName
                 stopCore()
-                status.value = XrayStatus(note = "وصل نشد: $msg")
+                set(XrayStatus(iranDirect = iranDirect, note = "وصل نشد: $msg"))
                 stopForegroundCompat(); stopSelf()
             }
         }
@@ -274,8 +260,11 @@ class XrayVpnService : VpnService() {
     /** Last read of the DNS log before the core stops (0.4.4). */
     @Volatile private var learner: (() -> Unit)? = null
 
+    /** This session's learned sites (0.4.5: kept here, handed to the UI through [XrayIpc.PENDING_FILE]). */
+    @Volatile private var learnedNow: List<LearnedSite> = emptyList()
+
     /** Reads and empties Xray's DNS log, then updates the learned Iranian sites. */
-    private fun drain(log: File, store: app.xo.data.Store, ctx: LearnedIr.Ctx) = synchronized(this) {
+    private fun drain(log: File, ctx: LearnedIr.Ctx) = synchronized(this) {
         val text = try {
             if (log.length() == 0L) return@synchronized
             java.io.RandomAccessFile(log, "rw").use { f ->
@@ -285,10 +274,14 @@ class XrayVpnService : VpnService() {
             }
         } catch (_: Throwable) { return@synchronized }
         val answers = text.lineSequence().filter { it.contains(" -> [") }.mapNotNull { LearnedIr.parse(it) }.distinct().toList()
-        if (answers.isEmpty() || !store.state.value.learnIr) return@synchronized
+        if (answers.isEmpty()) return@synchronized
         val now = System.currentTimeMillis()
-        val cur = store.state.value.learnedIr
-        if (LearnedIr.observe(cur, answers, ctx, now) !== cur) store.editLearned { LearnedIr.observe(it, answers, ctx, now) }
+        val cur = learnedNow
+        val next = LearnedIr.observe(cur, answers, ctx, now)
+        if (next !== cur) {
+            learnedNow = next
+            XrayIpc.writePending(this, next)
+        }
     }
 
     private fun stopCore() {
@@ -323,7 +316,8 @@ class XrayVpnService : VpnService() {
         scope?.cancel(); scope = null
         stopCore()
         stopForegroundCompat()
-        status.update { XrayStatus(note = if (it.on) "" else it.note, iranDirect = it.iranDirect) }
+        val it = status.value
+        set(XrayStatus(note = if (it.on) "" else it.note, iranDirect = it.iranDirect))
     }
 
     override fun onRevoke() {

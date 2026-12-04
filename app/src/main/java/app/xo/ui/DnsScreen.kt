@@ -117,7 +117,7 @@ fun DnsScreen(vm: Vm) {
             vm.liveMs = Vm.TESTING; vm.place = null
             if (dns.on && dns.entry.isNotEmpty()) vm.place = Geo.lookup(dns.entry)
         }
-        if (dns.on && dns.entry.isNotEmpty()) LiveLoop(dns.entry, dns.tcp, vm.liveTick, everyMs = 10_000) {
+        if (dns.on && dns.entry.isNotEmpty()) LiveLoop(dns.entry, dns.tcp, vm.liveTick, everyMs = 60_000) {
             vm.liveMs = Vm.TESTING
             vm.liveMs = withContext(Dispatchers.IO) { Tests.dnsRtt(dns.entry, dns.tcp) }
         }
@@ -136,8 +136,10 @@ fun DnsScreen(vm: Vm) {
         Gap(14)
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Pill("تست اتصال", Modifier.weight(1f), busy = testing) {
+                // 0.4.5: nothing selected: the fastest measured config, else the first one
                 val s = vm.store.cfg(vm.store.state.value.selected)
-                if (s == null) { vm.toast("اول یک کانفیگ انتخاب کنید"); return@Pill }
+                    ?: vm.autoPick(vpn = false)?.let { c -> vm.select(c); vm.toast("انتخاب خودکار: «${c.name}»"); vm.store.cfg(c.id) }
+                if (s == null) { vm.toast("هنوز ساب یا کانفیگی اضافه نکرده‌اید"); return@Pill }
                 testing = true
                 scope.launch {
                     // test from the phone's own network, not through a WireGuard tunnel

@@ -27,7 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.xo.data.Geo
 import app.xo.data.Pinger
-import app.xo.xray.XrayVpnService
+import app.xo.xray.Xray
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -35,7 +35,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun VpnScreen(vm: Vm) {
     val st by vm.store.state.collectAsState()
-    val xs by XrayVpnService.status.collectAsState()
+    val xs by Xray.status.collectAsState()
     var addRibbon by remember { mutableStateOf(false) }
     val sel = vm.store.cfg(st.vpnSelected)
     val on = xs.on
@@ -57,10 +57,11 @@ fun VpnScreen(vm: Vm) {
             onToggle = { if (on || xs.starting) vm.stopVpn() else vm.startVpn() },
         )
         LaunchedEffect(on, xs.cfgId, xs.socksPort) { vm.vpnMs = Vm.TESTING; vm.vpnPlace = null }
-        if (on) LiveLoop(xs.cfgId, xs.socksPort, vm.liveTick, everyMs = 10_000) {
+        if (on) LiveLoop(xs.cfgId, xs.socksPort, vm.liveTick, everyMs = 60_000) {
             vm.vpnMs = Vm.TESTING
             // through the core itself: the app is outside its own tunnel
-            vm.vpnMs = withContext(Dispatchers.IO) { XrayVpnService.measure() }
+            // (0.4.5: asked from the ":vpn" process, where the core runs; every 60 s and only while X1 is in front)
+            vm.vpnMs = Xray.measure()
             if (vm.vpnPlace == null && xs.socksPort > 0) vm.vpnPlace = Geo.viaSocks(xs.socksPort)
         }
         if (xs.note.isNotEmpty()) {
@@ -103,7 +104,7 @@ fun VpnScreen(vm: Vm) {
 @Composable
 fun MiniPowerVpn(vm: Vm) {
     val st by vm.store.state.collectAsState()
-    val xs by XrayVpnService.status.collectAsState()
+    val xs by Xray.status.collectAsState()
     val sel = vm.store.cfg(st.vpnSelected)
     MiniBar(
         title = when { xs.on -> xs.cfgName; sel != null -> sel.second.name; else -> "کانفیگی انتخاب نشده" },

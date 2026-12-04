@@ -124,6 +124,22 @@ object LearnedIr {
         return if (kept.size == list.size) list else kept
     }
 
+    /** 0.4.5: the list as JSON, for handing it between the ":vpn" process and the UI. */
+    fun toJson(list: List<LearnedSite>): String = org.json.JSONArray(list.map {
+        org.json.JSONObject().put("h", it.host).put("t", it.learnedAt).put("u", it.usedAt)
+    }).toString()
+
+    /** The other way; null when [s] is not a list (a half-written or foreign file). */
+    fun fromJson(s: String?): List<LearnedSite>? = try {
+        val a = org.json.JSONArray(s ?: "")
+        (0 until a.length()).mapNotNull { i ->
+            val o = a.optJSONObject(i) ?: return@mapNotNull null
+            o.optString("h").takeIf { it.isNotEmpty() }?.let { LearnedSite(it, o.optLong("t"), o.optLong("u", o.optLong("t"))) }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
     /** The hostnames to give the Iranian resolver on connect: live, not "always VPN". */
     fun forConfig(list: List<LearnedSite>, now: Long, overrides: XrayConfig.Overrides): List<String> =
         prune(list, now).map { it.host }.filter { candidate(it) != null && !inList(it, overrides.alwaysVpn) }.distinct()

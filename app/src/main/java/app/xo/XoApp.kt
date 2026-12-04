@@ -15,12 +15,17 @@ class XoApp : Application() {
     override fun onCreate() {
         super.onCreate()
         val proc = processName()
+        // 0.4.5: the ":vpn" process runs the Go core; what Go prints before dying (panic,
+        // fatal error) goes to stderr, which Android throws away. Keep it in a file.
+        if (proc.endsWith(":vpn")) Crash.captureStderr(this)
         Crash.install(this, proc)
-        // the ":wg" process only runs WireGuard: none of the app's state lives there,
-        // and its DnsVpnService.status is always "off", so it must not touch Private DNS
+        // the ":wg" and ":vpn" processes only run WireGuard / Xray: none of the app's state lives
+        // there (xo.json is written only here), and their DnsVpnService.status is always "off",
+        // so they must not touch Private DNS
         if (proc != packageName) return
         store = Store(this)
         wg = Wg(this)
+        app.xo.xray.Xray.init(this, store)
         // a crash or a forced stop left Private DNS changed: put it back
         if (!DnsVpnService.status.value.on) PrivateDns.restore(this)
     }
