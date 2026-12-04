@@ -58,8 +58,8 @@ namespace X1
         static readonly Guid COND_FLAGS = new Guid("632ce23b-5167-435c-86d7-e903684aa80c");
         static readonly Guid COND_LOCAL_ADDRESS = new Guid("d9ee00de-c1ef-4617-bfe3-ffd8f5a08957");
         static readonly Guid COND_REMOTE_ADDRESS = new Guid("b235ae9a-1d64-49b8-a44c-5ff3d9095045");
-        static readonly Guid COND_LOCAL_PORT = new Guid("0c1ba1af-5765-453f-af22-a8f7915ac77b");
-        static readonly Guid COND_REMOTE_PORT = new Guid("c35a604d-d22b-4e1a-91b4-68f6744ee67b");
+        static readonly Guid COND_LOCAL_PORT = new Guid("0c1ba1af-5765-453f-af22-a8f791ac775b");
+        static readonly Guid COND_REMOTE_PORT = new Guid("c35a604d-d22b-4e1a-91b4-68f674ee674b");
         static readonly Guid COND_PROTOCOL = new Guid("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7");
         static readonly Guid COND_APP_ID = new Guid("d78e1e87-8644-4ea5-9437-d809ecefc971");
 

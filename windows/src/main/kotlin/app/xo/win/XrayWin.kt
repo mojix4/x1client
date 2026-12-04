@@ -387,8 +387,8 @@ object XrayWin {
     }
 
     /**
-     * Every 15 s: the server answers through Xray's SOCKS port? Four misses in
-     * a row (a minute) while xray.exe still runs: one reconnect. Also notes
+     * Every 15 s: network/sleep checks; every 30 s: the server answers through Xray's SOCKS port?
+     * Three misses in a row (a minute and a half) while xray.exe still runs: one reconnect. Also notes
      * sleep/resume (a jump in the clock) and network changes in the timeline.
      */
     private fun startHealth() {
@@ -424,6 +424,8 @@ object XrayWin {
                         break
                     }
                 }
+                // the server check every 30 s (every other tick); the network checks above stay at 15 s
+                if (tick % 2 != 0) continue
                 val ms = httpDelay(s.socksPort)
                 if (ms > 0) {
                     if (misses >= 2) Timeline.add("سرور دوباره جواب داد (${ms}ms)")
@@ -431,15 +433,15 @@ object XrayWin {
                     misses = 0; continue
                 }
                 misses++
-                if (misses == 2) { Timeline.add("سرور ۳۰ ثانیه جواب نداده"); status.update { it.copy(note = "سرور جواب نمی‌دهد…") } }
-                if (misses >= 4) {
-                    Timeline.add("سرور یک دقیقه جواب نداد")
+                if (misses == 2) { Timeline.add("سرور یک دقیقه جواب نداده"); status.update { it.copy(note = "سرور جواب نمی‌دهد…") } }
+                if (misses >= 3) {
+                    Timeline.add("سرور یک دقیقه و نیم جواب نداد")
                     misses = 0
                     if (System.currentTimeMillis() - lastAuto > 3 * 60_000) {
                         // the next pick prefers another way out, if there is one
                         if (s.outIface.isNotEmpty()) avoid = setOf(s.outIface)
                         killProcQuiet()
-                        autoReconnect("سرور یک دقیقه جواب نداد")
+                        autoReconnect("سرور یک دقیقه و نیم جواب نداد")
                         break
                     }
                 }

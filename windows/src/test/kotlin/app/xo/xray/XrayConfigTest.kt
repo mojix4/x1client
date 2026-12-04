@@ -411,7 +411,7 @@ class XrayConfigTest {
         val out = XrayConfig.outbound("vless://u@1.2.3.4:443?security=tls&sni=a.com")
         val cfg = JSONObject(XrayConfig.full(out, XrayConfig.Options(iranDirect = true, socksPort = 10999, killSwitch = true, blockQuic = true, apiPort = 10085)))
         val tun = cfg.getJSONArray("inbounds").getJSONObject(0).getJSONObject("settings")
-        assertEquals(listOf("allexceptlan", "misconfigtun"), tun.getJSONArray("autoSystemWfpBlockLeak").strs())
+        assertEquals(listOf("dns", "misconfigtun"), tun.getJSONArray("autoSystemWfpBlockLeak").strs())
         val api = cfg.getJSONObject("api")
         assertEquals("127.0.0.1:10085", api.getString("listen"))
         assertEquals(listOf("HandlerService"), api.getJSONArray("services").strs())

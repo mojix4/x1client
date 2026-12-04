@@ -59,7 +59,7 @@ fun WgScreen(vm: Vm) {
 
     LiveLoop(ws.upId, everyMs = 2000) { if (ws.upId.isNotEmpty()) vm.wg.poll() }
     LaunchedEffect(ws.upId) { vm.liveMs = Vm.TESTING; vm.place = null }
-    if (ws.upId.isNotEmpty()) LiveLoop(ws.upId, vm.liveTick, everyMs = 10_000) {
+    if (ws.upId.isNotEmpty()) LiveLoop(ws.upId, vm.liveTick, everyMs = 60_000) {
         if (vm.liveMs == Vm.TESTING) delay(1500) // let the first handshake finish
         vm.liveMs = Vm.TESTING
         // through the tunnel: 1.1.1.1 answers from wherever the server is

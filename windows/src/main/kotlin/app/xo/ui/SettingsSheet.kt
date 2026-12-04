@@ -65,7 +65,15 @@ fun SettingsSheet(vm: Vm, onClose: () -> Unit) {
                 // the drag handle of a bottom sheet
                 Box(Modifier.align(Alignment.CenterHorizontally).size(width = 36.dp, height = 4.dp).clip(RoundedCornerShape(50)).background(Xo.Line))
                 Gap(14)
-                Text("تنظیمات", fontWeight = FontWeight.Bold, fontSize = 19.sp, color = Xo.Ink)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("تنظیمات", fontWeight = FontWeight.Bold, fontSize = 19.sp, color = Xo.Ink, modifier = Modifier.weight(1f))
+                    // a clear way back: the backdrop is often hidden when the sheet fills the window
+                    Box(
+                        Modifier.clip(RoundedCornerShape(50)).background(Xo.Card2).border(1.dp, Xo.Line, RoundedCornerShape(50))
+                            .clickable(onClick = onClose).padding(horizontal = 14.dp, vertical = 7.dp),
+                        contentAlignment = Alignment.Center,
+                    ) { Text("✕  بستن", color = Xo.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium) }
+                }
                 Gap(16)
                 Column(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Xo.Card2)

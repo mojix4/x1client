@@ -50,7 +50,7 @@ VPN on Xray-core and WireGuard, with subscriptions (ribbons) shared between the 
 
 ## ساخت
 
-- CI: `.github/workflows/windows.yml` روی `windows-latest`: باینری‌ها با `scripts/fetch-bins.ps1` (هش‌ها در `scripts/bins.lock`)، تست‌ها، MSI (`packageMsi`) و نسخه‌ی پرتابل (app image با `X1.exe`). روی تگ `win-v0.1.2` به Release اضافه می‌شود.
+- CI: `.github/workflows/windows.yml` روی `windows-latest`: باینری‌ها با `scripts/fetch-bins.ps1` (هش‌ها در `scripts/bins.lock`)، تست‌ها، MSI (`packageMsi`) و نسخه‌ی پرتابل (app image با `X1.exe`). روی تگ `win-v0.1.5` به Release اضافه می‌شود.
 - محلی (هر سیستمی با JDK 17 و Gradle 8.11): `gradle -p windows test` و `gradle -p windows renderPreview` (عکس تب‌ها در `build/preview`).
 - پرتابل بدون ویندوز: `scripts/fetch-bins.sh`، `gradle -p windows portableLibs`، سپس `WIN_JDK_ZIP=<JDK ویندوز با همان نسخه‌ی jlink> scripts/make-portable.sh out.zip` (اجراکننده `X1.cmd` به جای `X1.exe`).
 

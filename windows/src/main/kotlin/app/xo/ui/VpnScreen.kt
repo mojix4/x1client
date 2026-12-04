@@ -58,7 +58,7 @@ fun VpnScreen(vm: Vm) {
             onToggle = { if (on || xs.starting) vm.stopVpn() else vm.startVpn() },
         )
         LaunchedEffect(on, xs.cfgId, xs.socksPort) { vm.vpnMs = Vm.TESTING; vm.vpnPlace = null }
-        if (on) LiveLoop(xs.cfgId, xs.socksPort, vm.liveTick, everyMs = 10_000) {
+        if (on) LiveLoop(xs.cfgId, xs.socksPort, vm.liveTick, everyMs = 60_000) {
             vm.vpnMs = Vm.TESTING
             // through Xray's own SOCKS port
             vm.vpnMs = withContext(Dispatchers.IO) { XrayWin.measure() }

@@ -648,7 +648,9 @@ object XrayConfig {
     fun full(proxy: JSONObject, o: Options): String {
         val geo = o.geo
         val sniff = JSONObject().put("enabled", true).put("destOverride", JSONArray(listOf("http", "tls", "quic")))
-        val leaks = if (o.killSwitch) WFP_BLOCK_ALL else WFP_BLOCK
+        // X1's own kill switch (guard) already blocks everything outside the TUN; Xray's "allexceptlan" on top of it
+        // stopped TCP through the TUN on the user's PC (0.1.3), so Xray keeps only its DNS/misconfig filters.
+        val leaks = WFP_BLOCK
         val inbounds = JSONArray()
             .put(JSONObject().put("tag", TUN_IN).put("protocol", "tun")
                 .put("settings", JSONObject().put("name", TUN_NAME).put("mtu", o.mtu).put("userLevel", 8)
