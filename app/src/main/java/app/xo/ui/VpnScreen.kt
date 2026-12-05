@@ -87,7 +87,7 @@ fun VpnScreen(vm: Vm) {
             Empty("هنوز سابی نیست", "با + یک ساب اضافه کنید. ساب‌ها بین تب DNS و VPN مشترک‌اند.")
         }
         st.ribbons.forEach { r ->
-            RibbonCard(vm, r, st.vpnSelected, onSelect = { vm.selectVpn(it) }, vpn = true)
+            RibbonCard(vm, r, st.vpnSelected, onSelect = { vm.pickVpn(it) }, vpn = true)
             Gap(10)
         }
         Gap(6)

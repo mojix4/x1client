@@ -180,7 +180,7 @@ fun DnsScreen(vm: Vm) {
             Empty("هنوز ریبونی نیست", "با + یک ساب XRay One اضافه کنید، یا یک ریبون خالی بسازید و کانفیگ‌ها را دستی بریزید.")
         }
         st.ribbons.forEach { r ->
-            RibbonCard(vm, r, st.selected, onSelect = { vm.select(it) })
+            RibbonCard(vm, r, st.selected, onSelect = { vm.pickDns(it, tcp) })
             Gap(10)
         }
     }
@@ -453,6 +453,7 @@ fun AddRibbonDialog(vm: Vm, close: () -> Unit) {
 @Composable
 private fun AddConfigDialog(vm: Vm, ribbonId: String, vpn: Boolean, close: () -> Unit) {
     val ctx = LocalContext.current
+    androidx.compose.runtime.LaunchedEffect(Unit) { app.xo.Crash.mark(ctx, "manual config box") }
     var text by remember { mutableStateOf("") }
     XoDialog("کانفیگ دستی", close, "افزودن", {
         val (n, w) = vm.store.addManual(ribbonId, text)

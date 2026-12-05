@@ -68,6 +68,31 @@ abstract class Vm {
     fun select(c: Cfg) = store.select(c.id)
     fun selectVpn(c: Cfg) = store.selectVpn(c.id)
 
+    /** 0.4.6: a tap on a config in the DNS tab; while DNS is on it moves to that config right away (like Windows). */
+    fun pickDns(c: Cfg, tcp: Boolean) {
+        val was = store.state.value.selected
+        store.select(c.id)
+        val ds = app.xo.dns.DnsVpnService.status.value
+        if (ds.on && c.id != was && !dnsBusy) startDns(tcp, auto = false)
+    }
+
+    /**
+     * 0.4.6: a tap on a config in the VPN tab. While the VPN is on it switches
+     * to it right away: the new tunnel is made before the old one closes, so
+     * nothing goes out on the real network in between (like Windows).
+     */
+    fun pickVpn(c: Cfg) {
+        store.selectVpn(c.id)
+        val xs = app.xo.xray.Xray.status.value
+        if ((xs.on || xs.starting) && c.id != xs.cfgId) {
+            switchVpn(c.id)
+            toast("رفتن به «${c.name}» بدون قطع شدن")
+        }
+    }
+
+    /** Connects the VPN tab to [cfgId] (replaces a running session in place). */
+    abstract fun switchVpn(cfgId: String)
+
     suspend fun refresh(id: String) {
         try {
             val n = store.refresh(id)

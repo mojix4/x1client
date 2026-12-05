@@ -243,6 +243,8 @@ class MainActivity : ComponentActivity() {
             connectVpn(c.id)
         }
 
+        override fun switchVpn(cfgId: String) = connectVpn(cfgId)
+
         /** Starts Xray on [cfgId]; DNS and WireGuard go off first (one tunnel at a time). */
         private fun connectVpn(cfgId: String) = safe {
             Crash.mark(this@MainActivity, "VPN connect")

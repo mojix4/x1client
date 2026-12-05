@@ -93,8 +93,59 @@ object Crash {
     fun take(ctx: Context): String? {
         val f = File(ctx.filesDir, FILE)
         val java = try { if (f.exists()) f.readText().also { f.delete() } else null } catch (_: Exception) { null }
+        val h = File(ctx.filesDir, HANG_FILE)
+        val hang = try { if (h.exists()) h.readText().also { h.delete() } else null } catch (_: Exception) { null }
         val native = nativeExit(ctx)
-        return listOfNotNull(java, native).joinToString("\n\n----\n\n").ifBlank { null }
+        return listOfNotNull(java, hang, native).joinToString("\n\n----\n\n").ifBlank { null }
+    }
+
+    /** The "main" thread's part of an ANR trace (all of it, cut, when not found). */
+    fun mainThread(trace: String, max: Int = 8000): String {
+        val i = trace.indexOf("\"main\"")
+        if (i < 0) return trace.take(max)
+        val end = trace.indexOf("\n\n", i).let { if (it < 0) trace.length else it }
+        return trace.substring(i, end).take(max)
+    }
+
+    const val HANG_FILE = "last_hang.txt"
+
+    /**
+     * 0.4.6: hang watch for the UI process. A small thread asks the main thread
+     * to answer every second; when it has not answered for 4 s, the main
+     * thread's stack is saved once (to [HANG_FILE]) and shown on the next start,
+     * even if the user pressed "Wait" and the app came back.
+     */
+    fun watchHangs(ctx: Context) {
+        val app = ctx.applicationContext
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        val t = Thread({
+            val seen = java.util.concurrent.atomic.AtomicLong(0)
+            var tick = 0L
+            fun nap(ms: Long) = try { Thread.sleep(ms); true } catch (_: InterruptedException) { false }
+            while (true) {
+                val my = ++tick
+                main.post { seen.set(my) }
+                if (!nap(1000)) return@Thread
+                if (seen.get() >= my) continue
+                // no answer yet: give it 4 s in all before calling it a hang
+                var waited = 1000L
+                while (seen.get() < my && waited < 4000) { if (!nap(500)) return@Thread; waited += 500 }
+                if (seen.get() >= my) continue
+                try {
+                    val st = android.os.Looper.getMainLooper().thread.stackTrace.joinToString("\n") { "    at $it" }
+                    val mark = Saved.prefs(app).getString("crash_mark", "") ?: ""
+                    File(app.filesDir, HANG_FILE).writeText(
+                        header(app, "main") + "hang: the screen did not respond for 4+ s at ${stamp(System.currentTimeMillis())}\n" +
+                            (if (mark.isNotEmpty()) "last action: $mark\n" else "") + "\nmain thread:\n" + st
+                    )
+                } catch (_: Throwable) {}
+                // one report per hang: wait until it answers again
+                while (seen.get() < my) { if (!nap(500)) return@Thread }
+            }
+        }, "x1-hang-watch")
+        t.isDaemon = true
+        t.priority = Thread.MIN_PRIORITY
+        t.start()
     }
 
     private fun nativeExit(ctx: Context): String? {
@@ -108,7 +159,7 @@ object Crash {
             val newest = exits.maxOfOrNull { it.timestamp } ?: 0L
             if (first) { p.edit().putLong("crash_seen", newest).apply(); return null } // first run of 0.4.1: old history is not ours to report
             val bad = exits.filter { e ->
-                e.timestamp > seen && (e.reason == ApplicationExitInfo.REASON_CRASH_NATIVE ||
+                e.timestamp > seen && (e.reason == ApplicationExitInfo.REASON_CRASH_NATIVE || e.reason == ApplicationExitInfo.REASON_ANR ||
                     // a Go panic / fatal error prints to stderr and exits with code 2: not a "native crash" to Android
                     (e.processName.endsWith(":vpn") && e.reason == ApplicationExitInfo.REASON_EXIT_SELF && e.status != 0))
             }
@@ -118,13 +169,20 @@ object Crash {
             bad.joinToString("\n\n") { e ->
                 buildString {
                     append(header(ctx, e.processName))
-                    append(if (e.reason == ApplicationExitInfo.REASON_CRASH_NATIVE) "native crash at ${stamp(e.timestamp)}\n"
-                        else "process exited (code ${e.status}) at ${stamp(e.timestamp)}\n")
+                    append(when (e.reason) {
+                        ApplicationExitInfo.REASON_CRASH_NATIVE -> "native crash at ${stamp(e.timestamp)}\n"
+                        ApplicationExitInfo.REASON_ANR -> "not responding (ANR), closed at ${stamp(e.timestamp)}\n"
+                        else -> "process exited (code ${e.status}) at ${stamp(e.timestamp)}\n"
+                    })
                     append("description: ${e.description ?: "-"}\n")
                     if (mark.isNotEmpty()) append("last action: $mark\n")
-                    // the tombstone is protobuf; its readable strings (frames, libraries, signal) are enough to see where
                     val trace = try { e.traceInputStream?.use { it.readBytes() } } catch (_: Exception) { null }
-                    if (trace != null) append("\n").append(strings(trace))
+                    if (trace != null) {
+                        // 0.4.6: an ANR trace is plain text (every thread); the main thread is what hung.
+                        // A native tombstone is protobuf; its readable strings are enough to see where.
+                        if (e.reason == ApplicationExitInfo.REASON_ANR) append("\n").append(mainThread(String(trace)))
+                        else append("\n").append(strings(trace))
+                    }
                     // 0.4.5: Go's own words (panic / fatal error), from the ":vpn" process's stderr
                     if (e.processName.endsWith(":vpn")) stderrFor(ctx, e.timestamp)?.let {
                         append("\n\n--- stderr (:vpn) ---\n").append(it)

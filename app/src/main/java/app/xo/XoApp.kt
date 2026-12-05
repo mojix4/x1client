@@ -26,6 +26,8 @@ class XoApp : Application() {
         store = Store(this)
         wg = Wg(this)
         app.xo.xray.Xray.init(this, store)
+        // 0.4.6: a screen hang (ANR) is saved with where it stuck, and shown on the next start
+        Crash.watchHangs(this)
         // a crash or a forced stop left Private DNS changed: put it back
         if (!DnsVpnService.status.value.on) PrivateDns.restore(this)
     }

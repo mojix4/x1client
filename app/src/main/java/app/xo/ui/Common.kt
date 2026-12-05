@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -76,14 +77,30 @@ fun xoFieldColors(accent: Color = LocalAccent.current.color) = OutlinedTextField
 
 @Composable
 fun Field(value: String, onChange: (String) -> Unit, label: String, placeholder: String = "", lines: Int = 1, ltr: Boolean = false) {
+    if (ltr) {
+        // 0.4.6: links are typed in a left-to-right box of its own, instead of a
+        // left-to-right text inside the right-to-left screen (the manual-config box hung on some phones)
+        val rtlLabel = androidx.compose.ui.text.TextStyle(textDirection = androidx.compose.ui.text.style.TextDirection.Rtl)
+        androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr) {
+            OutlinedTextField(
+                value, onChange, label = { Text(label, style = rtlLabel) },
+                placeholder = { if (placeholder.isNotEmpty()) Text(placeholder, color = Xo.Dim) },
+                singleLine = lines == 1, minLines = 1, maxLines = if (lines == 1) 1 else 6,
+                colors = xoFieldColors(), shape = RoundedCornerShape(14.dp),
+                textStyle = androidx.compose.ui.text.TextStyle(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace, fontSize = 12.sp),
+                modifier = Modifier.fillMaxWidth().then(if (lines > 1) Modifier.heightIn(min = (lines * 22 + 20).dp) else Modifier)
+            )
+        }
+        return
+    }
     OutlinedTextField(
         value, onChange, label = { Text(label) },
         placeholder = { if (placeholder.isNotEmpty()) Text(placeholder, color = Xo.Dim) },
         singleLine = lines == 1, minLines = lines, maxLines = if (lines == 1) 1 else 8,
         colors = xoFieldColors(), shape = RoundedCornerShape(14.dp),
         textStyle = androidx.compose.ui.text.TextStyle(
-            fontFamily = if (ltr) androidx.compose.ui.text.font.FontFamily.Monospace else Vazir, fontSize = if (ltr) 12.sp else 15.sp,
-            textDirection = if (ltr) androidx.compose.ui.text.style.TextDirection.Ltr else androidx.compose.ui.text.style.TextDirection.Content,
+            fontFamily = Vazir, fontSize = 15.sp,
+            textDirection = androidx.compose.ui.text.style.TextDirection.Content,
         ),
         modifier = Modifier.fillMaxWidth()
     )

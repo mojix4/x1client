@@ -174,13 +174,22 @@ class XrayVpnService : VpnService() {
     }
 
     private fun begin(id: String, name: String, server: String, outbound: String, iranDirect: Boolean) {
-        shutdown()
+        // 0.4.6: a session already up is replaced in place. Its TUN stays until the
+        // new one is made, so the phone never falls back to the real network in between.
+        val prevTun = tun
+        tun = null
+        scope?.cancel(); scope = null
+        val lastLearn = learner
+        learner = null
+        if (prevTun == null) stopCore()
         set(XrayStatus(starting = true, cfgId = id, cfgName = name, server = server, iranDirect = iranDirect))
         foreground(name)
         val sc = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = sc
         sc.launch {
             try {
+                // what the old session learned is saved before its log is reset
+                if (lastLearn != null) try { lastLearn() } catch (_: Throwable) {}
                 val geo = prepareGeo(this@XrayVpnService)
                 initEnv(this@XrayVpnService)
                 // read before the TUN is up: the phone network's own resolvers answer Iranian names
@@ -214,6 +223,11 @@ class XrayVpnService : VpnService() {
                 try { b.addDisallowedApplication(packageName) } catch (_: Exception) {}
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) b.setMetered(false)
                 val fd = b.establish() ?: throw Exception("اجازه‌ی VPN داده نشد")
+                // the new TUN now holds the routes: stop the old core and close its TUN
+                if (prevTun != null) {
+                    try { controller?.let { if (it.isRunning) it.stopLoop() } } catch (_: Throwable) {}
+                    try { prevTun.close() } catch (_: Exception) {}
+                }
                 tun = fd
                 val c = controller ?: Libv2ray.newCoreController(callback).also { controller = it }
                 var note = ""
@@ -236,6 +250,10 @@ class XrayVpnService : VpnService() {
                 }
             } catch (e: Throwable) {
                 val msg = e.message ?: e.javaClass.simpleName
+                if (prevTun != null && tun == null) {
+                    try { controller?.let { if (it.isRunning) it.stopLoop() } } catch (_: Throwable) {}
+                    try { prevTun.close() } catch (_: Exception) {}
+                }
                 stopCore()
                 set(XrayStatus(iranDirect = iranDirect, note = "وصل نشد: $msg"))
                 stopForegroundCompat(); stopSelf()
