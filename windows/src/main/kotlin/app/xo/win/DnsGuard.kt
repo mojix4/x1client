@@ -48,7 +48,19 @@ class DnsGuard(private val file: File, private val sys: DnsSystem) {
     @Volatile var active = false
         private set
 
-    class Applied(val changed: List<AdapterDns>, val failed: List<AdapterDns>, val nrpt: Boolean)
+    /** [nrpt] false = the "." rule could not be added (even on a second try); [boot] false = no boot-time restore task. */
+    class Applied(val changed: List<AdapterDns>, val failed: List<AdapterDns>, val nrpt: Boolean, val boot: Boolean = true) {
+        /** Plain-Persian warnings for the DNS tab and the report; empty when all went well. */
+        fun warnings(): List<String> = listOfNotNull(
+            if (failed.isNotEmpty()) "DNS این کارت‌ها عوض نشد: " + failed.joinToString("، ") { it.alias } else null,
+            if (!nrpt) "قانون DNS ویندوز (NRPT) اضافه نشد؛ بعضی برنامه‌ها شاید از DNS دیگری بپرسند" else null,
+            if (!boot) "کار بازگرداندن DNS هنگام روشن شدن ویندوز ساخته نشد؛ اگر ویندوز ناگهان خاموش شود، DNS را با باز کردن دوباره‌ی X1 برگردانید" else null,
+        )
+    }
+
+    /** 0.1.6: set when a backup file could not be read and was kept aside (as *.bad) instead of used. */
+    @Volatile var badBackup: String? = null
+        private set
 
     /** Adapters to change: up, with a default route, and not a tunnel of ours. */
     fun targets(all: List<AdapterDns>): List<AdapterDns> {
@@ -83,18 +95,19 @@ class DnsGuard(private val file: File, private val sys: DnsSystem) {
         else base.copy(server = server, adapters = base.adapters + targets.filter { t -> base.adapters.none { it.guid == t.guid } })
         write(backup)
         active = true
-        sys.armBootRestore()
+        val boot = sys.armBootRestore()
         val changed = mutableListOf<AdapterDns>()
         val failed = mutableListOf<AdapterDns>()
         for (a in targets) if (sys.setV4(a.index, listOf(server))) changed += a else failed += a
         sys.removeNrpt()
-        val nrpt = sys.addNrpt(server)
+        // 0.1.6: one more try before giving up on the rule (then it is shown as a warning)
+        val nrpt = sys.addNrpt(server) || sys.addNrpt(server)
         sys.flush()
         if (changed.isEmpty()) {
             restore()
             throw IllegalStateException("DNS هیچ کارت شبکه‌ای عوض نشد (دسترسی Administrator؟)")
         }
-        return Applied(changed, failed, nrpt)
+        return Applied(changed, failed, nrpt, boot)
     }
 
     /**
@@ -120,7 +133,17 @@ class DnsGuard(private val file: File, private val sys: DnsSystem) {
     fun restore(): Boolean {
         val b = read()
         if (b == null) {
-            if (file.exists()) file.delete() // unreadable: nothing we can do with it
+            // 0.1.6: unreadable (damaged): kept aside for the report, never deleted; it may hold the only copy of the old DNS
+            if (file.exists()) {
+                val bad = File(file.path + ".bad")
+                try {
+                    Files.move(file.toPath(), bad.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    badBackup = bad.path
+                } catch (_: Exception) {
+                    badBackup = file.path
+                    return false
+                }
+            }
             active = false
             sys.disarmBootRestore()
             return true

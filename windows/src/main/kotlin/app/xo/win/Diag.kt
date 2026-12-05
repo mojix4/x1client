@@ -51,6 +51,8 @@ object Diag {
         } else b.append("route table not readable\n")
         val ds = DnsMode.status.value
         b.append("DNS tab: on=${ds.on} entry=${ds.entry} tcp=${ds.tcp} · DNS backup pending=${safe { DnsMode.guard.hasBackup().toString() }}\n")
+        if (ds.note.isNotEmpty()) b.append("DNS tab note: ${ds.note.replace("\n", " | ")}\n")
+        DnsMode.guard.badBackup?.let { b.append("DNS backup was unreadable, kept as: $it\n") }
 
         section("Timeline")
         b.append(Timeline.text().ifEmpty { "(empty)" }).append('\n')

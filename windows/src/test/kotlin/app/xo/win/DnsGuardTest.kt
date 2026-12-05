@@ -30,10 +30,14 @@ private class FakeDns(vararg a: AdapterDns) : DnsSystem {
         adapters[k] = adapters[k]!!.copy(v4 = servers)
         return true
     }
-    override fun addNrpt(server: String): Boolean { beforeChange(); nrpt = server; return true }
+    /** how many addNrpt calls fail before one works */
+    var nrptFails = 0
+    var nrptCalls = 0
+    var bootOk = true
+    override fun addNrpt(server: String): Boolean { beforeChange(); nrptCalls++; if (nrptFails-- > 0) return false; nrpt = server; return true }
     override fun removeNrpt(): Boolean { if (failNrptRemove) return false; nrpt = null; return true }
     override fun flush() { flushes++ }
-    override fun armBootRestore(): Boolean { task = true; return true }
+    override fun armBootRestore(): Boolean { task = bootOk; return bootOk }
     override fun disarmBootRestore() { task = false }
     fun v4(guid: String) = adapters[guid]!!.v4
 }
@@ -178,11 +182,35 @@ class DnsGuardTest {
         assertEquals(listOf("Wi-Fi"), r.changed.map { it.alias })
     }
 
-    @Test fun unreadableBackupIsDropped() {
+    @Test fun unreadableBackupIsKeptAside() {
         val f = tmp(); f.parentFile.mkdirs(); f.writeText("{not json")
         val sys = FakeDns(wifi)
-        assertTrue(DnsGuard(f, sys).restore())
+        val g = DnsGuard(f, sys)
+        assertTrue(g.restore())
         assertFalse(f.exists())
+        val bad = File(f.path + ".bad")
+        assertTrue("a damaged backup is kept, never deleted", bad.exists())
+        assertEquals("{not json", bad.readText())
+        assertEquals(bad.path, g.badBackup)
+    }
+
+    @Test fun nrptIsTriedTwice() {
+        val sys = FakeDns(wifi); sys.nrptFails = 1
+        val r = DnsGuard(tmp(), sys).apply("203.0.113.5")
+        assertTrue(r.nrpt); assertEquals(2, sys.nrptCalls); assertTrue(r.warnings().isEmpty())
+    }
+
+    @Test fun nrptFailureIsAWarning() {
+        val sys = FakeDns(wifi); sys.nrptFails = 5
+        val r = DnsGuard(tmp(), sys).apply("203.0.113.5")
+        assertFalse(r.nrpt); assertEquals(1, r.warnings().size)
+        assertEquals(listOf("203.0.113.5"), sys.v4("{A}")) // DNS itself still changed
+    }
+
+    @Test fun bootTaskFailureIsAWarning() {
+        val sys = FakeDns(wifi); sys.bootOk = false
+        val r = DnsGuard(tmp(), sys).apply("203.0.113.5")
+        assertFalse(r.boot); assertEquals(1, r.warnings().size)
     }
 
     @Test fun encodingRoundTrip() {

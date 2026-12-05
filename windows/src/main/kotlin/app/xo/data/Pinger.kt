@@ -182,10 +182,17 @@ object Geo {
     /** [ip] empty = this device's own public address (through whatever tunnel is up). */
     suspend fun lookup(ip: String = "", proxy: java.net.Proxy? = null): Place? = withContext(Dispatchers.IO) {
         if (ip.isNotEmpty()) cache[ip]?.let { return@withContext it }
-        val p = ipwho(ip, proxy) ?: ipapi(ip, proxy)
+        // own address: the IPv4 one (the server picks IPv6 for a dual-stack site when it has it).
+        // ip-api.com and api.ipify.org answer only over IPv4; ipwho.is also has IPv6.
+        val p = if (ip.isEmpty()) ipapi("", proxy) ?: ipv4(proxy)?.let { v4 -> ipwho(v4, proxy) ?: Place(v4, "", "") } ?: ipwho("", proxy)
+            else ipwho(ip, proxy) ?: ipapi(ip, proxy)
         if (p != null && ip.isNotEmpty()) cache[ip] = p
         p
     }
+
+    /** This device's public IPv4 address as seen through [proxy], or null. */
+    private fun ipv4(proxy: java.net.Proxy?): String? =
+        get("https://api.ipify.org?format=json", proxy)?.optString("ip")?.takeIf { it.matches(Regex("""\d+\.\d+\.\d+\.\d+""")) }
 
     /** The exit as seen through a local SOCKS port (the VPN tab: this app itself is outside its tunnel). */
     suspend fun viaSocks(port: Int): Place? =

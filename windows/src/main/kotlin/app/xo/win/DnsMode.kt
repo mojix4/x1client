@@ -87,7 +87,7 @@ object DnsMode {
                 val r = guard.apply(server)
                 status.update {
                     it.copy(on = true, starting = false, tcp = forceTcp, local = forceTcp, adapters = r.changed.map { a -> a.alias },
-                        note = if (r.failed.isNotEmpty()) "DNS این کارت‌ها عوض نشد: " + r.failed.joinToString("، ") { a -> a.alias } else "")
+                        note = r.warnings().joinToString("\n"))
                 }
             } catch (e: Exception) {
                 fail(e.message ?: e.javaClass.simpleName); return@launch
@@ -168,8 +168,8 @@ object DnsMode {
             try {
                 // this network blocks UDP 53: the forwarder goes over TCP from the start
                 val server = startLocal(tcp = true)
-                guard.apply(server)
-                status.update { it.copy(tcp = true, local = true, note = "UDP 53 در این شبکه جواب نمی‌دهد؛ X1 به TCP رفت") }
+                val r = guard.apply(server)
+                status.update { it.copy(tcp = true, local = true, note = (listOf("UDP 53 در این شبکه جواب نمی‌دهد؛ X1 به TCP رفت") + r.warnings()).joinToString("\n")) }
             } catch (e: Exception) {
                 status.update { it.copy(note = e.message ?: "رفتن به TCP نشد") }
             }
@@ -191,7 +191,14 @@ object DnsMode {
     }
 
     /** At start-up (and from the boot task): a DNS change left by a crash or power cut is put back. */
-    fun recover(): Boolean = if (guard.hasBackup()) guard.restore() else true
+    fun recover(): Boolean {
+        val ok = if (guard.hasBackup()) guard.restore() else true
+        // 0.1.6: a damaged backup is kept aside, not used: say so on the DNS tab
+        if (guard.badBackup != null && !status.value.on) status.update {
+            it.copy(note = "فایل پشتیبان DNS خراب بود و کنار گذاشته شد؛ اگر نام سایت‌ها باز نمی‌شود، DNS کارت شبکه را در تنظیمات ویندوز روی خودکار بگذارید")
+        }
+        return ok
+    }
 
     /** Everything off but nothing to restore (development on Linux). */
     private object NoDns : DnsSystem {
