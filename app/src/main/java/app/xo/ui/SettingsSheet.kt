@@ -86,6 +86,25 @@ fun SettingsSheet(vm: Vm, onClose: () -> Unit) {
                 Text("فقط روی تب VPN اثر دارد؛ اگر وصل باشید، VPN با تنظیم تازه دوباره وصل می‌شود.", color = Xo.Dim, fontSize = 11.sp)
             }
             Gap(14)
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Xo.Card2)
+                    .border(1.dp, if (vm.sortByPing) Xo.Teal.copy(alpha = 0.45f) else Xo.Line, RoundedCornerShape(20.dp))
+                    .padding(start = 16.dp, end = 10.dp, top = 12.dp, bottom = 14.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("مرتب‌سازی کانفیگ‌ها بر اساس پینگ", color = Xo.Ink, fontWeight = FontWeight.Medium, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                    Spacer(Modifier.width(8.dp))
+                    Switch(vm.sortByPing, { vm.changeSortByPing(it) }, colors = switchColors(Xo.Teal))
+                }
+                Gap(4)
+                Text(
+                    if (vm.sortByPing)
+                        "روشن: در هر ریبون، کانفیگ‌ها بر اساس آخرین پینگِ همین تب مرتب می‌شوند: کمترین پینگ بالا و کانفیگ‌هایی که جواب نداده‌اند آخر فهرست. مرتب‌سازی وقتی اعمال می‌شود که پینگ‌گرفتن تمام شده باشد، تا فهرست زیر دستتان نپرد."
+                    else "خاموش: کانفیگ‌ها با همان ترتیب خود ساب نشان داده می‌شوند.",
+                    color = Xo.Soft, fontSize = 12.sp
+                )
+            }
+            Gap(14)
             LearnedSites(vm)
             Gap(14)
             Overrides(vm)
@@ -172,3 +191,4 @@ private fun LearnedSites(vm: Vm) {
         Text("$n سایت فراموش می‌شود و دوباره از داخل تونل یاد گرفته می‌شود.", color = Xo.Soft, fontSize = 13.sp)
     }
 }
+

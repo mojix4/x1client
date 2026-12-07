@@ -95,6 +95,7 @@ class MainActivity : ComponentActivity() {
         val app = application as XoApp
         vm = VmImpl(app.store, app.wg)
         vm.iranDirect = Saved.prefs(this).getBoolean("iran_direct", true)
+        vm.sortByPing = Saved.prefs(this).getBoolean("sort_by_ping", true)
         if (Build.VERSION.SDK_INT >= 33) notifAsk.launch(Manifest.permission.POST_NOTIFICATIONS)
         val crash = try { Crash.take(this) } catch (_: Throwable) { null }
         lifecycleScope.launch { try { vm.wg.sync() } catch (_: Throwable) {} }
@@ -284,6 +285,11 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        override fun changeSortByPing(on: Boolean) {
+            sortByPing = on
+            Saved.prefs(this@MainActivity).edit().putBoolean("sort_by_ping", on).apply()
+        }
+
         override fun changeOverrides(alwaysVpn: String, alwaysDirect: String) {
             store.setOverrides(alwaysVpn, alwaysDirect)
             val xs = Xray.status.value
@@ -382,3 +388,4 @@ private fun Root(vm: Vm, crash: String?, onExit: () -> Unit) {
         }
     }
 }
+

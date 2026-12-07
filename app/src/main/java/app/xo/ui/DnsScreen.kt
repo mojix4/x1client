@@ -358,7 +358,7 @@ fun RibbonCard(vm: Vm, r: Ribbon, selected: String, onSelect: (Cfg) -> Unit, acc
                         Spacer(Modifier.weight(1f))
                         if (r.configs.isNotEmpty()) SmallBtn("پینگ همه", accent) { vm.pingRibbon(r.id, vpn) }
                     }
-                    r.configs.forEach { c ->
+                    vm.displayConfigs(r, vpn).forEach { c ->
                         val isSel = c.id == selected
                         val isEntry = !vpn && c.host in r.entries
                         val why = if (vpn) remember(c.raw) { app.xo.xray.XrayConfig.problem(c.raw) } else null
@@ -630,3 +630,4 @@ fun MiniBar(title: String, on: Boolean, busy: Boolean, ms: Int?, onPing: () -> U
         }
     }
 }
+

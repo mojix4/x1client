@@ -10,6 +10,7 @@ import app.xo.data.Cfg
 import app.xo.data.Links
 import app.xo.data.Geo
 import app.xo.data.Pinger
+import app.xo.data.Ribbon
 import app.xo.data.Store
 import app.xo.data.WgTun
 import app.xo.wg.Wg
@@ -27,6 +28,8 @@ abstract class Vm {
     var settingsOpen by mutableStateOf(false)
     /** Settings: Iranian sites skip the VPN (Xray routing). */
     var iranDirect by mutableStateOf(true)
+    /** Settings: order each ribbon's configs by ping (best first, no answer last). */
+    var sortByPing by mutableStateOf(true)
     /** id -> ms; Pinger.FAIL for no answer, TESTING while it runs. */
     val pings = mutableStateMapOf<String, Int>()
     /** id -> tab whose ping is in [pings] (0 DNS, 1 VPN): the two tabs measure different things. */
@@ -56,6 +59,8 @@ abstract class Vm {
     abstract fun stopVpn()
     /** Saves the setting; a running VPN reconnects with it. */
     abstract fun changeIranDirect(on: Boolean)
+    /** Saves the sort-by-ping setting; lists re-order at once, nothing reconnects. */
+    abstract fun changeSortByPing(on: Boolean)
     /** Saves the "always VPN" / "always direct" lists; a running VPN reconnects with them. */
     abstract fun changeOverrides(alwaysVpn: String, alwaysDirect: String)
     /** 0.4.4: turns learning Iranian sites on/off; a running VPN reconnects. */
@@ -153,6 +158,27 @@ abstract class Vm {
     }
 
     /**
+     * The order a ribbon's configs are shown in on a tab ([vpn] = the VPN tab).
+     * Sort-by-ping off, or a ping round of this ribbon still running on this
+     * tab: the subscription's own order, so the list never jumps mid-test.
+     * Otherwise: configs measured on this tab first, best ping first; configs
+     * that gave no answer ([Pinger.FAIL]) last; ones never measured on this
+     * tab keep their subscription order in between. The sort is stable.
+     */
+    fun displayConfigs(r: Ribbon, vpn: Boolean): List<Cfg> {
+        if (!sortByPing) return r.configs
+        val tab = if (vpn) 1 else 0
+        fun ms(c: Cfg): Int? = if (pingTab[c.id] == tab) pings[c.id] else null
+        if (r.configs.any { ms(it) == TESTING }) return r.configs
+        return r.configs.sortedWith(
+            compareBy(
+                { c: Cfg -> when { ms(c) == null -> 1; ms(c) == Pinger.FAIL -> 2; else -> 0 } },
+                { c: Cfg -> ms(c)?.takeIf { it >= 0 } ?: Int.MAX_VALUE }
+            )
+        )
+    }
+
+    /**
      * Nothing selected on connect: the config of this tab with the lowest
      * measured ping, else the first one (VPN: the first Xray can run).
      */
@@ -186,3 +212,4 @@ abstract class Vm {
 
     companion object { const val TESTING = -2 }
 }
+
