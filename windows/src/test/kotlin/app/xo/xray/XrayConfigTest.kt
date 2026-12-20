@@ -186,6 +186,21 @@ class XrayConfigTest {
         assertEquals("salamander", s.getJSONObject("finalmask").getJSONArray("udp").getJSONObject(0).getString("type"))
     }
 
+
+    @Test fun threeXuiXhttpAndHysteria2Links() {
+        // Shapes 3x-ui generates: xhttp with extra={"mode":"auto"}, hy2 with alpn/fp/security params.
+        val x = XrayConfig.outbound(
+            "vless://u@h.example.com:54894?alpn=h2%2Chttp%2F1.1&encryption=none&extra=%7B%22mode%22%3A%22auto%22%7D" +
+                "&fp=chrome&host=h.example.com&mode=auto&path=%2Fx&security=tls&sni=h.example.com&type=xhttp#x"
+        ).getJSONObject("streamSettings")
+        assertEquals("xhttp", x.getString("network"))
+        assertEquals("auto", x.getJSONObject("xhttpSettings").getString("mode"))
+        assertFalse(x.getJSONObject("xhttpSettings").has("extra"))
+        val h = XrayConfig.outbound("hysteria2://secret@h.example.com:32536?alpn=h3&fp=chrome&security=tls&sni=h.example.com#h")
+        assertEquals("hysteria", h.getString("protocol"))
+        assertEquals(32536, h.getJSONObject("settings").getInt("port"))
+    }
+
     @Test fun unsupported() {
         assertFalse(XrayConfig.supported("tuic://u:p@1.2.3.4:443"))
         assertTrue(XrayConfig.supported("hy2://p@1.2.3.4:443"))
