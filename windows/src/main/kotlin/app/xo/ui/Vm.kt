@@ -284,7 +284,10 @@ class Vm(val store: Store, private val scope: CoroutineScope) {
     /** The VPN tab's ping of one config (real delay; a link Xray cannot run gets the plain server ping). */
     suspend fun pingVpn(c: Cfg): Int {
         val ms = withContext(Dispatchers.IO) { realDelay(c) }
-        return if (ms == Int.MIN_VALUE) Pinger.one(Pinger.target(c)) else ms
+        // Real-delay measurement can fail for XHTTP/Hysteria2 even when the
+        // config connects; fall back to the server-reply ping instead of
+        // showing no ping for a working config.
+        return if (ms == Int.MIN_VALUE || ms == Pinger.FAIL) Pinger.one(Pinger.target(c)) else ms
     }
 
     /** 0.2.0: saves the auto-ping interval (0 = off). */

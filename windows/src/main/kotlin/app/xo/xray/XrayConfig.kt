@@ -267,7 +267,10 @@ object XrayConfig {
                 if (p.mode.isNotEmpty()) x.put("mode", p.mode)
                 if (p.extra.isNotEmpty()) {
                     val e = try { JSONObject(p.extra) } catch (_: Exception) { throw UnsupportedLink("پارامتر extra در xhttp خراب است") }
-                    x.put("extra", e)
+                    // 3x-ui emits extra={"mode":"auto"}; mode is a top-level
+                    // xhttpSettings field, not an extra field.
+                    e.remove("mode")
+                    if (e.length() > 0) x.put("extra", e)
                 }
                 s.put("xhttpSettings", x)
                 hostSni = p.host
