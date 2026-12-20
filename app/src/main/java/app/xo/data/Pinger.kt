@@ -30,6 +30,15 @@ object Pinger {
     const val FAIL = -1
     private val rnd = SecureRandom()
 
+    /**
+     * 0.5.6: when another app's VPN carries the phone's traffic and lets apps
+     * go around it, config pings use the phone's own network instead (set by
+     * XoApp from [app.xo.Under]); null = the normal way. The live ping of a
+     * connected tunnel ([tcp]) never uses it.
+     */
+    @Volatile var around: Around? = null
+    interface Around { fun socket(): Socket; fun resolve(host: String): InetAddress }
+
     data class Target(val id: String, val host: String, val port: Int, val mode: Mode, val sni: String = "")
     enum class Mode { TLS, PLAIN, UDP }
 
@@ -56,9 +65,9 @@ object Pinger {
 
     suspend fun one(t: Target): Int = withContext(Dispatchers.IO) {
         when (t.mode) {
-            Mode.UDP -> icmp(t.host)
+            Mode.UDP -> quic(t.host, t.port).takeIf { it >= 0 } ?: icmp(t.host)
             else -> {
-                val ip = try { InetAddress.getByName(t.host) } catch (_: Exception) { return@withContext FAIL }
+                val ip = try { around?.let { a -> try { a.resolve(t.host) } catch (_: Exception) { null } } ?: InetAddress.getByName(t.host) } catch (_: Exception) { return@withContext FAIL }
                 // best of two, so a slow first handshake does not decide it
                 val a = probe(ip, t)
                 val b = if (a >= 0) probe(ip, t) else FAIL
@@ -73,7 +82,7 @@ object Pinger {
     }
 
     private fun probe(ip: InetAddress, t: Target): Int = try {
-        Socket().use { s ->
+        (around?.let { a -> try { a.socket() } catch (_: Exception) { null } } ?: Socket()).use { s ->
             s.soTimeout = 4000
             s.connect(InetSocketAddress(ip, t.port), 4000)
             s.tcpNoDelay = true
@@ -85,6 +94,36 @@ object Pinger {
             s.getOutputStream().apply { write(hello); flush() }
             s.getInputStream().read() // first byte back, or -1 when the server hangs up
             ((System.nanoTime() - t0) / 1_000_000).toInt().coerceAtLeast(1)
+        }
+    } catch (_: Exception) {
+        FAIL
+    }
+
+
+    /**
+     * UDP configs (Hysteria2/TUIC are QUIC): a QUIC long-header packet with a
+     * grease version makes any QUIC server answer with Version Negotiation
+     * (RFC 9000), so this times the real UDP port. ICMP alone is not enough:
+     * many networks drop echo requests, which left working Hysteria2 configs
+     * showing no ping. -1 = no answer.
+     */
+    fun quic(host: String, port: Int): Int = try {
+        val ip = InetAddress.getByName(host)
+        java.net.DatagramSocket().use { s ->
+            s.soTimeout = 3000
+            val dcid = ByteArray(8).also { rnd.nextBytes(it) }
+            val pkt = java.io.ByteArrayOutputStream()
+            pkt.write(0xc0) // long header, Initial
+            pkt.write(byteArrayOf(0x1a, 0x2a, 0x3a, 0x4a)) // grease version -> Version Negotiation
+            pkt.write(dcid.size); pkt.write(dcid)
+            pkt.write(0) // no source connection id
+            val data = pkt.toByteArray()
+            val t0 = System.nanoTime()
+            s.send(java.net.DatagramPacket(data, data.size, ip, port))
+            val buf = ByteArray(2048)
+            val resp = java.net.DatagramPacket(buf, buf.size)
+            s.receive(resp)
+            if (resp.length > 0) ((System.nanoTime() - t0) / 1_000_000).toInt().coerceAtLeast(1) else FAIL
         }
     } catch (_: Exception) {
         FAIL
@@ -162,9 +201,10 @@ object Geo {
     suspend fun lookup(ip: String = "", proxy: java.net.Proxy? = null): Place? = withContext(Dispatchers.IO) {
         if (ip.isNotEmpty()) cache[ip]?.let { return@withContext it }
         // own address: the IPv4 one (the server picks IPv6 for a dual-stack site when it has it).
-        // ip-api.com and api.ipify.org answer only over IPv4; ipwho.is also has IPv6.
-        val p = if (ip.isEmpty()) ipapi("", proxy) ?: ipv4(proxy)?.let { v4 -> ipwho(v4, proxy) ?: Place(v4, "", "") } ?: ipwho("", proxy)
-            else ipwho(ip, proxy) ?: ipapi(ip, proxy)
+        // api.ipify.org answers only over IPv4; ipwho.is also has IPv6.
+        // 0.4.9 (issue #1, finding 7): HTTPS only; the plain-HTTP ip-api.com lookup is gone.
+        val p = if (ip.isEmpty()) ipv4(proxy)?.let { v4 -> ipwho(v4, proxy) ?: Place(v4, "", "") } ?: ipwho("", proxy)
+            else ipwho(ip, proxy)
         if (p != null && ip.isNotEmpty()) cache[ip] = p
         p
     }
@@ -195,10 +235,4 @@ object Geo {
         return Place(j.optString("ip"), cc, fa(cc, j.optString("country")))
     }
 
-    private fun ipapi(ip: String, proxy: java.net.Proxy?): Place? {
-        val j = get("http://ip-api.com/json/$ip?fields=status,query,country,countryCode", proxy) ?: return null
-        if (j.optString("status") != "success") return null
-        val cc = j.optString("countryCode")
-        return Place(j.optString("query"), cc, fa(cc, j.optString("country")))
-    }
 }
