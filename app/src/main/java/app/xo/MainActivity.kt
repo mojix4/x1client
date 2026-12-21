@@ -54,7 +54,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
+import app.xo.data.Update
 import app.xo.data.Cfg
+import app.xo.data.Split
 import app.xo.data.Ribbon
 import app.xo.data.Store
 import app.xo.dns.DnsVpnService
@@ -95,9 +97,27 @@ class MainActivity : ComponentActivity() {
         val app = application as XoApp
         vm = VmImpl(app.store, app.wg)
         vm.iranDirect = Saved.prefs(this).getBoolean("iran_direct", true)
+        vm.sortByPing = Saved.prefs(this).getBoolean("sort_by_ping", true)
+        vm.usageChart = Saved.prefs(this).getBoolean("usage_chart", true)
+        vm.autoPingMin = Saved.prefs(this).getInt("auto_ping_min", 0)
+        vm.autoAnyIp = Saved.prefs(this).getBoolean("auto_any_ip", false)
+        try {
+            val j = org.json.JSONObject(Saved.prefs(this).getString("exit_ips", "{}") ?: "{}")
+            j.keys().forEach { k -> vm.exitIps[k] = j.getString(k) }
+        } catch (_: Exception) {}
         if (Build.VERSION.SDK_INT >= 33) notifAsk.launch(Manifest.permission.POST_NOTIFICATIONS)
         val crash = try { Crash.take(this) } catch (_: Throwable) { null }
         lifecycleScope.launch { try { vm.wg.sync() } catch (_: Throwable) {} }
+        vm.startAutoPing()
+        // 0.5.3: pings kept across screens and restarts; usage of each sub kept fresh
+        vm.keepPings(Saved.prefs(this).getString("pings", "{}")) { Saved.prefs(this).edit().putString("pings", it).apply() }
+        vm.startUsage()
+        // 0.5.0: a quiet look for a new version, at most once a day
+        val lastCheck = Saved.prefs(this).getLong("update_check", 0)
+        if (System.currentTimeMillis() - lastCheck > 24 * 3600_000L) {
+            Saved.prefs(this).edit().putLong("update_check", System.currentTimeMillis()).apply()
+            vm.checkUpdate(silent = true)
+        }
         setContent { XoTheme { Root(vm, crash, onExit = ::exitAll) } }
     }
 
@@ -122,6 +142,66 @@ class MainActivity : ComponentActivity() {
     }
 
     inner class VmImpl(override val store: Store, override val wg: Wg) : Vm() {
+        /** 0.5.0: GitHub through the VPN when it is on (X1 itself is outside its own tunnel). */
+        private fun updateProxy(): java.net.Proxy? {
+            val xs = Xray.status.value
+            return if (xs.on && xs.socksPort > 0) java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", xs.socksPort)) else null
+        }
+
+        override fun checkUpdate(silent: Boolean) {
+            if (updateBusy) return
+            updateBusy = true
+            if (!silent) updateNote = ""
+            lifecycleScope.launch {
+                // the snackbar is not there yet right after start
+                if (silent) kotlinx.coroutines.delay(4000)
+                try {
+                    val r = withContext(Dispatchers.IO) { Update.viaVpn(updateProxy()) { p -> Update.latest(Regex("^v\\d"), ".apk", p) } }
+                    if (r != null && Update.newer(r.version, BuildConfig.VERSION_NAME)) {
+                        updateRel = r
+                        updateNote = "نسخه‌ی ${r.version} آمده است" + (r.notes.lineSequence().firstOrNull { it.isNotBlank() }?.let { ": ${it.take(120)}" } ?: "")
+                        if (silent) toast("نسخه‌ی تازه‌ی X1 (${r.version}) آمده؛ از تنظیمات نصبش کنید")
+                    } else if (!silent) updateNote = "X1 به‌روز است (${BuildConfig.VERSION_NAME})"
+                } catch (e: Exception) {
+                    if (!silent) updateNote = "بررسی نشد: ${e.message ?: e.javaClass.simpleName}"
+                } finally { updateBusy = false }
+            }
+        }
+
+        /** 0.5.6: X1 is outside its own Xray VPN, so "without" is simply the phone's own network. */
+        override val updateTwoWays: Boolean get() = updateProxy() != null
+
+        override fun installUpdate(viaVpn: Boolean) {
+            val r = updateRel ?: return
+            if (updatePct >= 0) return
+            // Android 8+: X1 needs "install unknown apps" once
+            if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+                toast("اجازه‌ی «نصب برنامه‌های ناشناس» را برای X1 روشن کنید و دوباره «نصب» را بزنید")
+                try {
+                    startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, android.net.Uri.parse("package:$packageName")))
+                } catch (_: Exception) {}
+                return
+            }
+            updatePct = 0
+            val px = if (viaVpn) updateProxy() else null
+            updateNote = if (px != null) "دانلود از راه VPN…" else if (updateTwoWays) "دانلود بدون VPN…" else "دانلود مستقیم (VPN خاموش است)…"
+            lifecycleScope.launch {
+                try {
+                    val f = java.io.File(java.io.File(cacheDir, "updates"), "X1-${r.version}.apk")
+                    withContext(Dispatchers.IO) {
+                        f.parentFile?.listFiles()?.forEach { if (it.name != f.name) it.delete() }
+                        Update.download(r, f, px) { p -> runOnUiThread { updatePct = p } }
+                    }
+                    val uri = androidx.core.content.FileProvider.getUriForFile(this@MainActivity, "$packageName.files", f)
+                    startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK))
+                    updateNote = "نصب‌کننده‌ی اندروید باز شد"
+                } catch (e: Exception) {
+                    updateNote = "دانلود نشد: ${e.message ?: e.javaClass.simpleName}"
+                } finally { updatePct = -1 }
+            }
+        }
+
         /** A failure inside a connect or ping shows its text instead of closing the app. */
         private val onError = kotlinx.coroutines.CoroutineExceptionHandler { _, e ->
             dnsBusy = false; vpnBusy = false
@@ -284,6 +364,71 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        override fun changeSortByPing(on: Boolean) {
+            sortByPing = on
+            Saved.prefs(this@MainActivity).edit().putBoolean("sort_by_ping", on).apply()
+        }
+
+        private var toldOtherVpn = false
+
+        override suspend fun beforePing() {
+            withContext(Dispatchers.IO) { Under.refresh(this@MainActivity) }
+            val ours = Xray.status.value.on || DnsVpnService.status.value.on || wg.status.value.upId.isNotEmpty()
+            if (!ours && Under.stuckInside() && !toldOtherVpn) {
+                toldOtherVpn = true
+                toast("VPN برنامه‌ی دیگری روشن است و اجازه نمی‌دهد پینگ‌ها از بیرونش گرفته شود؛ در آن برنامه X1 را مستثنا کنید (v2rayNG: تنظیمات ← Per-app proxy ← حالت Bypass ← X1)")
+            }
+        }
+
+        override fun changeUsageChart(on: Boolean) {
+            usageChart = on
+            Saved.prefs(this@MainActivity).edit().putBoolean("usage_chart", on).apply()
+        }
+
+        override fun changeAutoPing(min: Int) {
+            autoPingMin = min
+            Saved.prefs(this@MainActivity).edit().putInt("auto_ping_min", min).apply()
+        }
+
+        override fun changeAutoAnyIp(on: Boolean) {
+            autoAnyIp = on
+            Saved.prefs(this@MainActivity).edit().putBoolean("auto_any_ip", on).apply()
+        }
+
+        override fun rememberExit(cfgId: String, ip: String) {
+            if (cfgId.isEmpty() || ip.isEmpty() || exitIps[cfgId] == ip) return
+            exitIps[cfgId] = ip
+            // only configs that still exist are kept
+            val ids = store.state.value.ribbons.flatMap { r -> r.configs.map { it.id } }.toSet()
+            exitIps.keys.retainAll(ids)
+            Saved.prefs(this@MainActivity).edit().putString("exit_ips", org.json.JSONObject(exitIps as Map<*, *>).toString()).apply()
+        }
+
+        override fun changeSplit(s: Split) {
+            store.setSplit(s)
+            val xs = Xray.status.value
+            val wgUp = wg.status.value.upId
+            when {
+                xs.on || xs.starting -> {
+                    connectVpn(if (store.cfg(xs.cfgId) != null) xs.cfgId else store.state.value.vpnSelected)
+                    toast("تونل جداگانه ذخیره شد؛ VPN دوباره وصل می‌شود")
+                }
+                wgUp.isNotEmpty() -> {
+                    store.state.value.tunnels.firstOrNull { it.id == wgUp }?.let { t -> launch { wg.up(t) } }
+                    toast("تونل جداگانه ذخیره شد؛ وایرگارد دوباره وصل می‌شود")
+                }
+                else -> toast("تونل جداگانه ذخیره شد")
+            }
+        }
+
+        override fun appList(): List<Pair<String, String>> = try {
+            val pm = packageManager
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                .map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
+                .filter { it.first != packageName }.distinctBy { it.first }.sortedBy { it.second.lowercase() }
+        } catch (_: Exception) { emptyList() }
+
         override fun changeOverrides(alwaysVpn: String, alwaysDirect: String) {
             store.setOverrides(alwaysVpn, alwaysDirect)
             val xs = Xray.status.value
@@ -343,7 +488,7 @@ private fun Root(vm: Vm, crash: String?, onExit: () -> Unit) {
                     Spacer(Modifier.width(8.dp))
                     // app version, small and quiet, always left-to-right
                     Text(
-                        "v" + app.xo.BuildConfig.VERSION_NAME, color = Xo.Dim, fontSize = 10.sp,
+                        "v" + BuildConfig.VERSION_NAME, color = Xo.Dim, fontSize = 10.sp,
                         style = androidx.compose.ui.text.TextStyle(textDirection = androidx.compose.ui.text.style.TextDirection.Ltr),
                         modifier = Modifier.clip(RoundedCornerShape(50)).border(1.dp, Xo.Line, RoundedCornerShape(50))
                             .padding(horizontal = 7.dp, vertical = 1.dp)

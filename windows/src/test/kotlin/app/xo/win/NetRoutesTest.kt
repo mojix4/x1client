@@ -117,4 +117,18 @@ class NetRoutesTest {
         assertTrue(NetRoutes.inPrefix("172.19.0.2", "172.19.0.0/30")); assertFalse(NetRoutes.inPrefix("172.19.0.5", "172.19.0.0/30"))
         assertFalse(NetRoutes.inPrefix("x", "0.0.0.0/0")); assertFalse(NetRoutes.inPrefix("1.1.1.1", "0.0.0.0/33"))
     }
+
+    @Test fun foreignTunnelAndPhysical() {
+        val wifi = NetRoutes.Iface(5, "Wi-Fi", metric = 35, up = true, connectivity = "Internet", addrs = listOf("192.168.1.20"))
+        val tun = NetRoutes.Iface(9, "singbox_tun", metric = 5, up = true, addrs = listOf("172.18.0.1"))
+        val routes = listOf(
+            NetRoutes.Route(5, "0.0.0.0/0", "192.168.1.1", 0),
+            NetRoutes.Route(9, "0.0.0.0/1", "", 0), NetRoutes.Route(9, "128.0.0.0/1", "", 0),
+        )
+        val s = NetRoutes.Snapshot(mapOf(5 to wifi, 9 to tun), routes)
+        assertEquals("singbox_tun", NetRoutes.foreignTunnel(s)?.alias)
+        assertEquals("Wi-Fi", NetRoutes.physical(s)?.alias)
+        val plain = NetRoutes.Snapshot(mapOf(5 to wifi), routes.take(1))
+        assertNull(NetRoutes.foreignTunnel(plain))
+    }
 }

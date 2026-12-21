@@ -76,20 +76,59 @@ class DnsVpnService : VpnService() {
             }
         }
 
-        /** GET http://<entry>/xo-act/<key>. Returns null on success, else a reason. */
-        fun activate(ip: String, key: String): String? = try {
-            val c = URL("http://$ip/xo-act/$key").openConnection() as HttpURLConnection
+        /**
+         * Entries known to take signed activation (XRay One >= 0.28.5). Once one
+         * has, the plain key is never sent to it again, so nobody on the path
+         * can force the old form. Set by [app.xo.XoApp] in every process.
+         */
+        @Volatile var actPrefs: android.content.SharedPreferences? = null
+
+        private class ActReply(val code: Int, val v2: Boolean, val time: Long?)
+
+        private fun get(url: String): ActReply {
+            val c = URL(url).openConnection() as HttpURLConnection
             c.connectTimeout = 6000; c.readTimeout = 8000
             c.instanceFollowRedirects = false
-            val code = c.responseCode
-            c.disconnect()
-            when (code) {
-                200 -> null
-                404 -> "ورودی این کلید را نمی‌شناسد (ساب غیرفعال است یا تحریم‌شکن روی این سرور خاموش است)"
-                else -> "پاسخ نامعمول ورودی: $code"
+            try {
+                val code = c.responseCode
+                return ActReply(code, c.getHeaderField("XO-Act") == "2", c.getHeaderField("XO-Time")?.toLongOrNull())
+            } finally {
+                c.disconnect()
             }
-        } catch (e: Exception) {
-            "به ورودی نرسیدیم (پورت ۸۰): ${e.javaClass.simpleName}"
+        }
+
+        private fun answer(code: Int): String? = when (code) {
+            200 -> null
+            404 -> "ورودی این کلید را نمی‌شناسد (ساب غیرفعال است یا تحریم‌شکن روی این سرور خاموش است)"
+            else -> "پاسخ نامعمول ورودی: $code"
+        }
+
+        /**
+         * 0.4.9 (issue #1, finding 2): signed, one-time activation first; the
+         * classic /xo-act/<key> only for an entry that has never answered it.
+         */
+        fun activate(ip: String, key: String): String? {
+            val signed = actPrefs?.getBoolean("v2:$ip", false) == true
+            try {
+                var r = get("http://$ip" + ActSign.path(key, System.currentTimeMillis() / 1000))
+                if (r.v2 && r.code == 403 && r.time != null) {
+                    // the phone's clock is off: sign with the entry's own time
+                    r = get("http://$ip" + ActSign.path(key, r.time))
+                }
+                if (r.v2) {
+                    if (!signed) actPrefs?.edit()?.putBoolean("v2:$ip", true)?.apply()
+                    return if (r.code == 403) "ورودی امضای فعال‌سازی را نپذیرفت (${r.code})" else answer(r.code)
+                }
+            } catch (e: Exception) {
+                if (signed) return "به ورودی نرسیدیم (پورت ۸۰): ${e.javaClass.simpleName}"
+            }
+            if (signed) return "ورودی قبلاً فعال‌سازی امضاشده داشت و الان ندارد؛ کلید ساده فرستاده نشد (ممکن است کسی سر راه دستکاری کند)"
+            // an older XRay One: the classic link
+            return try {
+                answer(get("http://$ip/xo-act/$key").code)
+            } catch (e: Exception) {
+                "به ورودی نرسیدیم (پورت ۸۰): ${e.javaClass.simpleName}"
+            }
         }
     }
 

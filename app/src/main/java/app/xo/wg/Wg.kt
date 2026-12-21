@@ -10,6 +10,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
+import app.xo.data.Split
 import app.xo.data.WgTun
 import app.xo.dns.Saved
 import com.wireguard.config.Config
@@ -93,9 +94,13 @@ class Wg(ctx: Context) {
         }
     }
 
+    /** 0.5.7: the split tunnel to put into the running conf (set by XoApp from the Store). */
+    var split: () -> Split = { Split() }
+
     suspend fun up(t: WgTun) {
         status.value = status.value.copy(busy = true, note = "")
-        val r = call(WgService.UP, Bundle().apply { putString("id", t.id); putString("conf", t.conf) })
+        val conf = Split.wgConf(t.conf, split(), app.packageName)
+        val r = call(WgService.UP, Bundle().apply { putString("id", t.id); putString("conf", conf) })
         status.value = when {
             r == null -> WgStatus(note = "وایرگارد جواب نداد")
             (r.getString("upId") ?: "") == t.id -> { remember(true); WgStatus(upId = t.id) }

@@ -14,6 +14,8 @@ class XoApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // 0.4.9: which unblocker entries take signed activation (see DnsVpnService.activate)
+        app.xo.dns.DnsVpnService.actPrefs = getSharedPreferences("xo_act", MODE_PRIVATE)
         val proc = processName()
         // 0.4.5: the ":vpn" process runs the Go core; what Go prints before dying (panic,
         // fatal error) goes to stderr, which Android throws away. Keep it in a file.
@@ -25,7 +27,13 @@ class XoApp : Application() {
         if (proc != packageName) return
         store = Store(this)
         wg = Wg(this)
+        wg.split = { store.state.value.split }
         app.xo.xray.Xray.init(this, store)
+        // 0.5.1: X1 stays outside its own tunnels, so a filtered sub server is tried again through the running Xray VPN
+        store.other = { fetch ->
+            val xs = app.xo.xray.Xray.status.value
+            if (xs.on && xs.socksPort > 0) fetch(java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", xs.socksPort))) else null
+        }
         // 0.4.6: a screen hang (ANR) is saved with where it stuck, and shown on the next start
         Crash.watchHangs(this)
         // a crash or a forced stop left Private DNS changed: put it back

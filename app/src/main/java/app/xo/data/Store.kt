@@ -32,6 +32,7 @@ data class Ribbon(
     val hours: Int = 0,
     val wgLinks: List<String> = emptyList(),
     val updated: Long = 0,
+    val usage: Usage = Usage(),     // 0.5.3: subscription-userinfo + daily readings
 )
 
 data class WgTun(val id: String, val name: String, val conf: String, val ribbon: String = "") {
@@ -51,6 +52,8 @@ data class State(
     val vpnSelected: String = "", // Cfg id used by the VPN tab
     val alwaysVpn: String = "",    // VPN tab overrides, one domain or IP/CIDR per line (0.4.3)
     val alwaysDirect: String = "",
+    /** 0.5.7: split tunnel by app */
+    val split: Split = Split(),
     val learnIr: Boolean = true,   // 0.4.4: learn Iranian sites automatically
     val learnedIr: List<app.xo.xray.LearnedSite> = emptyList(),
 )
@@ -82,6 +85,25 @@ class Store(ctx: Context) {
 
     fun renameRibbon(id: String, name: String) = edit { s ->
         s.copy(ribbons = s.ribbons.map { if (it.id == id) it.copy(name = name.trim().ifBlank { Names.pick(names()) }) else it })
+    }
+
+    /**
+     * 0.5.0: changes a ribbon's name and sub link. Returns true when the link
+     * changed: the caller fetches the new sub, whose configs then replace the
+     * old ones (they stay until that works, so a typo does not empty the ribbon).
+     */
+    fun editRibbon(id: String, name: String, sub: String): Boolean {
+        val old = state.value.ribbons.firstOrNull { it.id == id } ?: return false
+        val link = sub.trim()
+        edit { s ->
+            s.copy(ribbons = s.ribbons.map {
+                if (it.id != id) it
+                else it.copy(name = name.trim().ifBlank { Names.pick(names()) }, sub = link,
+                    // a new sub's unblocker data comes with its first fetch
+                    entries = if (link != old.sub) emptyList() else it.entries, hours = if (link != old.sub) 0 else it.hours)
+            })
+        }
+        return link != old.sub && link.isNotEmpty()
     }
 
     fun deleteRibbon(id: String) = edit { s ->
@@ -128,6 +150,8 @@ class Store(ctx: Context) {
     }
 
     /** The VPN tab's "always VPN" / "always direct" lists, as typed. */
+    fun setSplit(s: Split) = edit { it.copy(split = s) }
+
     fun setOverrides(alwaysVpn: String, alwaysDirect: String) =
         edit { it.copy(alwaysVpn = alwaysVpn.trim(), alwaysDirect = alwaysDirect.trim()) }
 
@@ -145,7 +169,7 @@ class Store(ctx: Context) {
     suspend fun refresh(ribbonId: String): Int = withContext(Dispatchers.IO) {
         val r = _s.value.ribbons.firstOrNull { it.id == ribbonId } ?: return@withContext 0
         if (r.sub.isBlank()) return@withContext 0
-        val got = fetchSub(r.sub)
+        val got = fetchAny(r.sub)
         val subKey = Links.subKey(r.sub)
         val old = r.configs.associateBy { it.raw }
         val selRaw = r.configs.firstOrNull { it.id == _s.value.selected }?.raw
@@ -159,10 +183,29 @@ class Store(ctx: Context) {
             val vsel = if (vselRaw != null) cfgs.firstOrNull { it.raw == vselRaw }?.id ?: "" else s.vpnSelected
             s.copy(ribbons = s.ribbons.map {
                 if (it.id == ribbonId) it.copy(configs = cfgs, entries = got.entries, hours = got.hours, wgLinks = wg,
-                    updated = System.currentTimeMillis()) else it
+                    updated = System.currentTimeMillis(), usage = readUsage(it.usage, got.usage)) else it
             }, selected = sel, vpnSelected = vsel)
         }
         syncWg(ribbonId, wg.mapNotNull { Links.wgConf(it) } + listOfNotNull(got.conf?.let { "WireGuard" to it }))
+    }
+
+    /**
+     * 0.5.3: reads only the sub's usage (traffic and days left) and keeps a
+     * reading for today; the configs stay as they are. Same two ways as [refresh].
+     * Returns false when the server sends no usage.
+     */
+    suspend fun refreshUsage(ribbonId: String): Boolean = withContext(Dispatchers.IO) {
+        val r = _s.value.ribbons.firstOrNull { it.id == ribbonId } ?: return@withContext false
+        if (r.sub.isBlank()) return@withContext false
+        val m = fetchAny(r.sub).usage ?: return@withContext false
+        edit { s -> s.copy(ribbons = s.ribbons.map { if (it.id == ribbonId) it.copy(usage = readUsage(it.usage, m)) else it }) }
+        true
+    }
+
+    private fun readUsage(u: Usage, m: Map<String, Long>?): Usage {
+        if (m == null) return u
+        val now = System.currentTimeMillis()
+        return u.read(m["upload"] ?: 0, m["download"] ?: 0, m["total"] ?: 0, m["expire"] ?: 0, now, Usage.today(now))
     }
 
     fun wgCount(ribbonId: String) = _s.value.tunnels.count { it.ribbon == ribbonId }
@@ -178,6 +221,11 @@ class Store(ctx: Context) {
         s.copy(tunnels = s.tunnels.map { if (it.id == id) it.copy(name = name.trim().ifBlank { it.name }) else it })
     }
 
+    /** 0.4.9: replaces a tunnel's .conf (the one-tap leak fix). */
+    fun setTunnelConf(id: String, conf: String) = edit { s ->
+        s.copy(tunnels = s.tunnels.map { if (it.id == id) it.copy(conf = conf.trim() + "\n") else it })
+    }
+
     fun deleteTunnel(id: String) = edit { s -> s.copy(tunnels = s.tunnels.filterNot { it.id == id }) }
 
     /** Fetches a ribbon's subscription and syncs its WireGuard configs. Returns how many were added. */
@@ -189,25 +237,53 @@ class Store(ctx: Context) {
         return Cfg(newId(), p.name, p.kind, p.host, p.port, subKey ?: Links.credKey(p.cred), link)
     }
 
-    class SubResult(val links: List<String>, val entries: List<String>, val hours: Int, val conf: String?)
+    class SubResult(val links: List<String>, val entries: List<String>, val hours: Int, val conf: String?, val usage: Map<String, Long>? = null)
 
-    private fun fetchSub(url: String): SubResult {
-        val c = URL(url).openConnection() as HttpURLConnection
+    /** 0.5.1: the server answered that this sub does not exist: no use trying another way. */
+    class SubNotFound : Exception("این ساب پیدا نشد (۴۰۴)")
+
+    /**
+     * 0.5.1: the other way to a sub server when the normal one fails (a
+     * filtered server, or one that only answers Iran): Android: through the running Xray VPN (X1 itself stays outside its tunnels).
+     * Runs the fetch it is given that way, or returns null when there is no
+     * other way right now.
+     */
+    @Volatile var other: (((java.net.Proxy?) -> SubResult) -> SubResult?)? = null
+
+    /** 0.5.1: whether the last refresh came the other way ([other]). */
+    @Volatile var lastOther = false
+        private set
+
+    /** The normal way first; if that fails for any reason but a 404, the other way. */
+    private fun fetchAny(url: String): SubResult {
+        lastOther = false
+        val first = try { return fetchSub(url, null) } catch (e: SubNotFound) { throw e } catch (e: Exception) { e }
+        val o = other ?: throw first
+        val got = try { o { p -> fetchSub(url, p) } } catch (e: SubNotFound) { throw e } catch (e: Exception) {
+            throw Exception(OTHER_FAIL.format(first.message ?: "-", e.message ?: "-"))
+        } ?: throw first
+        lastOther = true
+        return got
+    }
+
+    private fun fetchSub(url: String, proxy: java.net.Proxy?): SubResult {
+        val c = (if (proxy != null) URL(url).openConnection(proxy) else URL(url).openConnection()) as HttpURLConnection
         c.connectTimeout = 10000
         c.readTimeout = 15000
         c.setRequestProperty("User-Agent", "xray-one-app/0.4 (X1)")
         c.setRequestProperty("Accept", "*/*")
         try {
             val code = c.responseCode
-            if (code == 404) throw Exception("این ساب پیدا نشد (۴۰۴)")
+            if (code == 404) throw SubNotFound()
             if (code !in 200..299) throw Exception("پاسخ سرور: $code")
+            val usage = Usage.parse(c.getHeaderField("subscription-userinfo"))
             val body = c.inputStream.bufferedReader().readText()
             val entries = (c.getHeaderField("XO-Unblock") ?: "").split(",").map { it.trim() }.filter { it.isNotEmpty() }
             val hours = c.getHeaderField("XO-Unblock-Hours")?.toIntOrNull() ?: 0
             val links = Links.splitBody(body)
             val conf = Links.confInBody(body)
             if (links.isEmpty() && conf == null) throw Exception("ساب خالی است یا غیرفعال شده")
-            return SubResult(links, entries, hours, conf)
+            return SubResult(links, entries, hours, conf, usage)
         } finally {
             c.disconnect()
         }
@@ -220,7 +296,7 @@ class Store(ctx: Context) {
     private fun save(s: State) {
         val j = JSONObject()
         j.put("ribbons", JSONArray(s.ribbons.map { r ->
-            JSONObject().put("id", r.id).put("name", r.name).put("sub", r.sub).put("hours", r.hours).put("updated", r.updated)
+            JSONObject().put("id", r.id).put("name", r.name).put("sub", r.sub).put("hours", r.hours).put("updated", r.updated).put("usage", r.usage.toJson())
                 .put("entries", JSONArray(r.entries)).put("wg", JSONArray(r.wgLinks))
                 .put("configs", JSONArray(r.configs.map { c ->
                     JSONObject().put("id", c.id).put("name", c.name).put("kind", c.kind).put("host", c.host).put("port", c.port)
@@ -232,6 +308,7 @@ class Store(ctx: Context) {
         j.put("vpnSelected", s.vpnSelected)
         j.put("alwaysVpn", s.alwaysVpn)
         j.put("alwaysDirect", s.alwaysDirect)
+        j.put("split", s.split.toJson())
         j.put("learnIr", s.learnIr)
         j.put("learnedIr", JSONArray(s.learnedIr.map { JSONObject().put("h", it.host).put("t", it.learnedAt).put("u", it.usedAt) }))
         val tmp = File(file.path + ".tmp")
@@ -240,6 +317,7 @@ class Store(ctx: Context) {
     }
 
     companion object {
+        const val OTHER_FAIL = "ساب از هیچ راهی دریافت نشد (راه اول: %s · راه دوم: %s)"
         /**
          * Reads xo.json without keeping or writing it (0.4.5: the ":vpn" process
          * reads the routing settings and learned sites this way; only the UI writes).
@@ -253,13 +331,14 @@ class Store(ctx: Context) {
                             Cfg(c.getString("id"), c.getString("name"), c.optString("kind"), c.optString("host"), c.optInt("port"),
                                 c.optString("key"), c.optString("raw"))
                         },
-                        r.optJSONArray("entries").strs(), r.optInt("hours"), r.optJSONArray("wg").strs(), r.optLong("updated"))
+                        r.optJSONArray("entries").strs(), r.optInt("hours"), r.optJSONArray("wg").strs(), r.optLong("updated"), Usage.fromJson(r.optJSONObject("usage")))
                 },
                 tunnels = j.optJSONArray("tunnels").objs().map { WgTun(it.getString("id"), it.getString("name"), it.getString("conf"), it.optString("ribbon")) },
                 selected = j.optString("selected"),
                 vpnSelected = j.optString("vpnSelected"),
                 alwaysVpn = j.optString("alwaysVpn"),
                 alwaysDirect = j.optString("alwaysDirect"),
+                split = Split.fromJson(j.optJSONObject("split")),
                 learnIr = j.optBoolean("learnIr", true),
                 learnedIr = j.optJSONArray("learnedIr").objs().mapNotNull { o ->
                     o.optString("h").takeIf { it.isNotEmpty() }?.let { app.xo.xray.LearnedSite(it, o.optLong("t"), o.optLong("u", o.optLong("t"))) }

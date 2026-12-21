@@ -63,6 +63,8 @@ fun VpnScreen(vm: Vm) {
             // (0.4.5: asked from the ":vpn" process, where the core runs; every 60 s and only while X1 is in front)
             vm.vpnMs = Xray.measure()
             if (vm.vpnPlace == null && xs.socksPort > 0) vm.vpnPlace = Geo.viaSocks(xs.socksPort)
+            // 0.4.8: the auto-ping keeps to configs with this exit IP
+            vm.vpnPlace?.let { vm.rememberExit(xs.cfgId, it.ip) }
         }
         if (xs.note.isNotEmpty()) {
             Gap(10)

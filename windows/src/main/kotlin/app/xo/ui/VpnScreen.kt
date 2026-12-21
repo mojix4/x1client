@@ -63,6 +63,8 @@ fun VpnScreen(vm: Vm) {
             // through Xray's own SOCKS port
             vm.vpnMs = withContext(Dispatchers.IO) { XrayWin.measure() }
             if (vm.vpnPlace == null && xs.socksPort > 0) vm.vpnPlace = Geo.viaSocks(xs.socksPort)
+            // 0.2.0: the auto-ping keeps to configs with this exit IP
+            vm.vpnPlace?.let { vm.rememberExit(xs.cfgId, it.ip) }
         }
         if (xs.note.isNotEmpty()) {
             Gap(10)

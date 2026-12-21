@@ -11,9 +11,11 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
+import app.xo.Alerts
 import android.os.ParcelFileDescriptor
 import app.xo.MainActivity
 import app.xo.R
+import app.xo.data.Split
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -43,6 +45,15 @@ import java.util.concurrent.atomic.AtomicBoolean
  * xo.json (read-only); newly learned sites go back through [XrayIpc.PENDING_FILE].
  */
 class XrayVpnService : VpnService() {
+    /**
+     * 0.4.9 (issue #1, finding 11): a fresh service has no core running yet,
+     * so a DNS log left by a killed ":vpn" process is stale: delete it.
+     */
+    override fun onCreate() {
+        super.onCreate()
+        try { File(noBackupFilesDir, "xray-dns.log").delete() } catch (_: Throwable) {}
+    }
+
     companion object {
         const val ACTION_START = "app.xo.xray.START"
         const val ACTION_STOP = "app.xo.xray.STOP"
@@ -61,6 +72,8 @@ class XrayVpnService : VpnService() {
             -1
         }
 
+        /** 0.4.9 (issue #1, finding 8). */
+        private const val NO_V6 = "مسیر IPv6 روی این گوشی ساخته نشد؛ ترافیک IPv6 ممکن است بیرون از VPN برود. «Block connections without VPN» یا خاموش کردن IPv6 جلویش را می‌گیرد."
         private const val NO_GEO = "فایل‌های geo پیدا نشد؛ فقط شبکه‌ی داخلی (و فهرست «همیشه مستقیم») مستقیم می‌رود"
         const val DELAY_URL = "https://www.gstatic.com/generate_204"
 
@@ -215,12 +228,24 @@ class XrayVpnService : VpnService() {
                     .addRoute("0.0.0.0", 0)
                     .addDnsServer("10.89.0.2")
                     .setConfigureIntent(PendingIntent.getActivity(this@XrayVpnService, 0, Intent(this@XrayVpnService, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
+                var v6 = true
                 try {
                     // IPv6 too, so it cannot leak past the tunnel
                     b.addAddress("fd89::1", 126); b.addRoute("::", 0)
-                } catch (_: Exception) {}
-                // Xray's own sockets must not come back into the TUN
-                try { b.addDisallowedApplication(packageName) } catch (_: Exception) {}
+                } catch (_: Exception) { v6 = false }
+                // Xray's own sockets must not come back into the TUN.
+                // 0.5.7 split tunnel: ONLY = just these apps in the TUN (X1 is not one of them, so it stays out);
+                // EXCEPT = X1 and these apps out. Allowed and disallowed cannot be mixed. An app no longer installed is skipped.
+                val split = st.split
+                var allowed = 0
+                if (split.active && split.mode == Split.Mode.ONLY) {
+                    for (p in split.apps) if (p != packageName) try { b.addAllowedApplication(p); allowed++ } catch (_: Exception) {}
+                }
+                if (allowed == 0) {
+                    try { b.addDisallowedApplication(packageName) } catch (_: Exception) {}
+                    if (split.active && split.mode == Split.Mode.EXCEPT)
+                        for (p in split.apps) if (p != packageName) try { b.addDisallowedApplication(p) } catch (_: Exception) {}
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) b.setMetered(false)
                 val fd = b.establish() ?: throw Exception("اجازه‌ی VPN داده نشد")
                 // the new TUN now holds the routes: stop the old core and close its TUN
@@ -241,7 +266,9 @@ class XrayVpnService : VpnService() {
                 }
                 if (!geo && iranDirect) note = NO_GEO
                 if (!c.isRunning) throw Exception("موتور Xray روشن نشد")
-                set(status.value.copy(on = true, starting = false, socksPort = port, note = note))
+                val shown = if (v6) note else listOf(note, NO_V6).filter { it.isNotEmpty() }.joinToString("\n")
+                val lock = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && try { isLockdownEnabled } catch (_: Throwable) { false }
+                set(status.value.copy(on = true, starting = false, socksPort = port, note = shown, lockdown = lock))
                 if (log != null && irSet != null && note.isEmpty()) {
                     val lc = LearnedIr.Ctx(XrayConfig.REMOTE_DNS.toSet(), localDns.toSet(), irSet, ov)
                     learner = { drain(log, lc) }
@@ -250,6 +277,8 @@ class XrayVpnService : VpnService() {
                 }
             } catch (e: Throwable) {
                 val msg = e.message ?: e.javaClass.simpleName
+                // 0.4.9: a running session was being replaced and failed: say loudly that the VPN is off
+                if (prevTun != null) Alerts.vpnDropped(this@XrayVpnService, status.value.lockdown)
                 if (prevTun != null && tun == null) {
                     try { controller?.let { if (it.isRunning) it.stopLoop() } } catch (_: Throwable) {}
                     try { prevTun.close() } catch (_: Exception) {}

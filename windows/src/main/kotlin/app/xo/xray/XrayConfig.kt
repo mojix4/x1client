@@ -267,7 +267,10 @@ object XrayConfig {
                 if (p.mode.isNotEmpty()) x.put("mode", p.mode)
                 if (p.extra.isNotEmpty()) {
                     val e = try { JSONObject(p.extra) } catch (_: Exception) { throw UnsupportedLink("پارامتر extra در xhttp خراب است") }
-                    x.put("extra", e)
+                    // 3x-ui emits extra={"mode":"auto"}; mode is a top-level
+                    // xhttpSettings field, not an extra field.
+                    e.remove("mode")
+                    if (e.length() > 0) x.put("extra", e)
                 }
                 s.put("xhttpSettings", x)
                 hostSni = p.host
@@ -514,13 +517,34 @@ object XrayConfig {
      * 127.0.0.1:[socksPort] and the proxy outbound only, no routing, so it
      * needs no geo files. The app then fetches generate_204 through the port.
      */
-    fun forDelay(proxy: JSONObject, socksPort: Int): String = JSONObject()
+    fun forDelay(proxy: JSONObject, socksPort: Int, iface: String = ""): String = JSONObject()
         .put("log", JSONObject().put("loglevel", "none"))
         .put("inbounds", JSONArray().put(JSONObject().put("tag", SOCKS_IN).put("listen", "127.0.0.1").put("port", socksPort)
             .put("protocol", "socks").put("settings", JSONObject().put("auth", "noauth").put("udp", false))))
-        .put("outbounds", JSONArray().put(JSONObject(proxy.toString()).put("tag", PROXY))
-            .put(JSONObject().put("tag", DIRECT).put("protocol", "freedom")))
+        .put("outbounds", JSONArray().put(boundTo(JSONObject(proxy.toString()), iface).put("tag", PROXY))
+            .put(boundTo(JSONObject().put("tag", DIRECT).put("protocol", "freedom"), iface)))
         .toString()
+
+    /**
+     * 0.2.1: a throwaway Xray that only goes straight out of [iface] (SOCKS in,
+     * freedom out): X1's own pings while a tunnel is up, so they measure this
+     * computer's own way to the server and not the tunnel's.
+     */
+    fun forDirect(socksPort: Int, iface: String): String = JSONObject()
+        .put("log", JSONObject().put("loglevel", "none"))
+        .put("inbounds", JSONArray().put(JSONObject().put("tag", SOCKS_IN).put("listen", "127.0.0.1").put("port", socksPort)
+            .put("protocol", "socks").put("settings", JSONObject().put("auth", "noauth").put("udp", false))))
+        .put("outbounds", JSONArray().put(boundTo(JSONObject().put("tag", DIRECT).put("protocol", "freedom"), iface)))
+        .toString()
+
+    /** 0.2.1: [o]'s sockets bound to the adapter [iface] (sockopt.interface, IP_UNICAST_IF on Windows); "" = unchanged. */
+    fun boundTo(o: JSONObject, iface: String): JSONObject {
+        if (iface.isBlank()) return o
+        val st = o.optJSONObject("streamSettings") ?: JSONObject().also { o.put("streamSettings", it) }
+        val so = st.optJSONObject("sockopt") ?: JSONObject().also { st.put("sockopt", it) }
+        so.put("interface", iface)
+        return o
+    }
 
     /** The TUN adapter on Windows (Wintun). */
     const val TUN_NAME = "X1"
@@ -589,6 +613,8 @@ object XrayConfig {
          * in-place switch to them resolves too. IPs are ignored.
          */
         val serverNames: List<String> = emptyList(),
+        /** 0.2.8: split tunnel by app (Xray's `process` rule) */
+        val split: app.xo.data.Split = app.xo.data.Split(),
     )
 
     fun full(proxy: JSONObject, iranDirect: Boolean, socksPort: Int, mtu: Int = 1500, geo: Boolean = true, wfp: Boolean = true): String =
@@ -720,6 +746,10 @@ object XrayConfig {
         // foreign names are never asked outside the tunnel; Iranian ones are asked locally
         rules.put(JSONObject().put("inboundTag", JSONArray().put(DNS_TAG_REMOTE)).put("outboundTag", PROXY))
         if (irDnsDomains.isNotEmpty()) rules.put(JSONObject().put("inboundTag", JSONArray().put(DNS_TAG_IR)).put("outboundTag", DIRECT))
+        // 0.2.8: split tunnel. EXCEPT: these programs go direct, before anything else decides.
+        val splitApps = if (o.split.active) o.split.apps.map { app.xo.data.Split.winProcess(it) }.filter { it.isNotEmpty() } else emptyList()
+        if (splitApps.isNotEmpty() && o.split.mode == app.xo.data.Split.Mode.EXCEPT)
+            rules.put(JSONObject().put("inboundTag", JSONArray().put(TUN_IN)).put("process", JSONArray(splitApps)).put("outboundTag", DIRECT))
         if (vpnDomains.isNotEmpty()) rules.put(JSONObject().put("domain", JSONArray(vpnDomains)).put("outboundTag", PROXY))
         if (vpnIps.isNotEmpty()) rules.put(JSONObject().put("ip", JSONArray(vpnIps)).put("outboundTag", PROXY))
         if (dirDomains.isNotEmpty()) rules.put(JSONObject().put("domain", JSONArray(dirDomains)).put("outboundTag", DIRECT))
@@ -734,9 +764,18 @@ object XrayConfig {
         // browser or app falls back to TCP right away. Only what the rules above did not send direct.
         if (o.blockQuic) rules.put(JSONObject().put("network", "udp").put("port", "443")
             .put("ip", JSONArray(listOf("0.0.0.0/0", "::/0"))).put("outboundTag", BLOCK))
+        // 0.2.8: split tunnel ONLY: these programs through the server, every other one from the TUN direct.
+        // Both carry an IP condition, so (like the QUIC rule) they only decide after the routing above,
+        // Iranian sites included, had its say on the resolved address.
+        if (splitApps.isNotEmpty() && o.split.mode == app.xo.data.Split.Mode.ONLY) {
+            val any = JSONArray(listOf("0.0.0.0/0", "::/0"))
+            rules.put(JSONObject().put("inboundTag", JSONArray().put(TUN_IN)).put("process", JSONArray(splitApps)).put("ip", any).put("outboundTag", PROXY))
+            rules.put(JSONObject().put("inboundTag", JSONArray().put(TUN_IN)).put("ip", any).put("outboundTag", DIRECT))
+        }
 
         // IPIfNonMatch: a sniffed domain no domain rule takes is resolved (by the DNS above) and matched by IP
-        val resolve = o.iranDirect || vpnIps.isNotEmpty() || dirIps.isNotEmpty() || o.blockQuic
+        val resolve = o.iranDirect || vpnIps.isNotEmpty() || dirIps.isNotEmpty() || o.blockQuic ||
+            (splitApps.isNotEmpty() && o.split.mode == app.xo.data.Split.Mode.ONLY)
         val root = JSONObject()
             .put("log", JSONObject().put("loglevel", "warning").apply {
                 // DNS answers for learning go to a private file the app reads and empties

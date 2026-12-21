@@ -287,6 +287,9 @@ fun RibbonCard(vm: Vm, r: Ribbon, selected: String, onSelect: (Cfg) -> Unit, acc
     var addCfg by remember { mutableStateOf(false) }
     var del by remember { mutableStateOf(false) }
     var delCfg by remember { mutableStateOf<Cfg?>(null) }
+    // 0.2.1: long press (or right click) on a config: share it (QR, copy) or delete it
+    var cfgMenu by remember { mutableStateOf<Cfg?>(null) }
+    var share by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     XoCard {
@@ -302,11 +305,14 @@ fun RibbonCard(vm: Vm, r: Ribbon, selected: String, onSelect: (Cfg) -> Unit, acc
                     )
                 }
                 if (!vpn && r.entries.isNotEmpty()) Chip("تحریم‌شکن")
+                // 0.2.0 (Android 0.4.9, issue #1 finding 6): the sub's body (every config's credentials) travels in clear
+                if (r.sub.startsWith("http://", ignoreCase = true)) Chip("ساب بدون رمزنگاری", Xo.Bad)
                 Icon(if (open) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown, null, tint = Xo.Soft)
                 Box {
                     Icon(Icons.Filled.MoreVert, "گزینه‌ها", tint = Xo.Soft, modifier = Modifier.clip(CircleShape).clickable { menu = true }.padding(8.dp))
                     DropdownMenu(menu, { menu = false }, containerColor = Xo.Card2) {
-                        DropdownMenuItem({ Text("تغییر نام") }, { menu = false; rename = true })
+                        DropdownMenuItem({ Text("ویرایش (نام و لینک ساب)") }, { menu = false; rename = true })
+                        DropdownMenuItem({ Text(if (r.sub.isNotBlank()) "اشتراک‌گذاری ساب" else "اشتراک‌گذاری کانفیگ‌ها") }, { menu = false; share = true })
                         DropdownMenuItem({ Text("پینگ همه") }, { menu = false; open = true; vm.pingRibbon(r.id, vpn) })
                         if (r.sub.isNotBlank()) DropdownMenuItem({ Text("به‌روزرسانی ساب") }, { menu = false; scope.launch { vm.refresh(r.id) } })
                         DropdownMenuItem({ Text("افزودن کانفیگ دستی") }, { menu = false; addCfg = true })
@@ -314,6 +320,8 @@ fun RibbonCard(vm: Vm, r: Ribbon, selected: String, onSelect: (Cfg) -> Unit, acc
                     }
                 }
             }
+            // 0.5.3: traffic, days left and the last 7 days, when the sub's server sends them
+            if (r.usage.known) UsageStrip(r.usage, accent, Modifier.padding(start = 18.dp, end = 18.dp, bottom = 12.dp), chart = vm.usageChart)
             AnimatedVisibility(open) {
                 Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp)) {
                     val wgN = vm.store.state.collectAsState().value.tunnels.count { it.ribbon == r.id }
@@ -325,7 +333,7 @@ fun RibbonCard(vm: Vm, r: Ribbon, selected: String, onSelect: (Cfg) -> Unit, acc
                         Spacer(Modifier.weight(1f))
                         if (r.configs.isNotEmpty()) SmallBtn("پینگ همه", accent) { vm.pingRibbon(r.id, vpn) }
                     }
-                    r.configs.forEach { c ->
+                    vm.displayConfigs(r, vpn).forEach { c ->
                         val isSel = c.id == selected
                         val isEntry = !vpn && c.host in r.entries
                         val why = if (vpn) remember(c.raw) { app.xo.xray.XrayConfig.problem(c.raw) } else null
@@ -335,8 +343,8 @@ fun RibbonCard(vm: Vm, r: Ribbon, selected: String, onSelect: (Cfg) -> Unit, acc
                                 .background(if (isSel) accent.copy(alpha = 0.10f) else Xo.Card)
                                 .combinedClickable(onClick = {
                                     if (usable) onSelect(c) else vm.toast(why ?: "این کانفیگ در VPN کار نمی‌کند")
-                                }, onLongClick = { delCfg = c })
-                                .onSecondaryClick { delCfg = c }
+                                }, onLongClick = { cfgMenu = c })
+                                .onSecondaryClick { cfgMenu = c }
                                 .padding(horizontal = 12.dp, vertical = 11.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -377,10 +385,42 @@ fun RibbonCard(vm: Vm, r: Ribbon, selected: String, onSelect: (Cfg) -> Unit, acc
     }
 
     if (rename) {
+        // 0.2.1: the sub link can be changed too (a new link from the panel replaces the old one)
+        
         var name by remember { mutableStateOf(r.name) }
-        XoDialog("نام ریبون", { rename = false }, "ذخیره", { vm.store.renameRibbon(r.id, name); rename = false }) {
+        var link by remember { mutableStateOf(r.sub) }
+        XoDialog("ویرایش ریبون", { rename = false }, "ذخیره", {
+            val l = link.trim()
+            if (l.isNotEmpty() && !l.startsWith("http")) { vm.toast("لینک ساب باید با http شروع شود"); return@XoDialog }
+            if (vm.store.editRibbon(r.id, name, l)) vm.launch { vm.refresh(r.id) }
+            rename = false
+        }) {
             Field(name, { name = it }, "نام", "خالی بماند: یک شماره")
+            Gap(10)
+            Field(link, { link = it }, "لینک ساب", "https://…/sub/…", ltr = true)
+            if (link.trim().startsWith("http://", ignoreCase = true)) {
+                Gap(6)
+                Text("این ساب بدون رمزنگاری (http) است؛ اگر پنل HTTPS دارد، از لینک https استفاده کنید.", color = Xo.Bad, fontSize = 12.sp)
+            }
+            Gap(4)
+            Text("چسباندن از کلیپ‌بورد", color = LocalAccent.current.color, fontSize = 13.sp, modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable {
+                link = clipText().trim()
+            }.padding(6.dp))
+            Gap(4)
+            Text(
+                if (r.sub.isBlank()) "با گذاشتن لینک، این ریبون دستی به ساب تبدیل می‌شود و کانفیگ‌های ساب جای کانفیگ‌های فعلی را می‌گیرند."
+                else "با لینک تازه، ساب همان لحظه دریافت می‌شود و کانفیگ‌هایش جای قبلی‌ها را می‌گیرند. خالی کردن لینک، ریبون را دستی می‌کند و کانفیگ‌ها می‌مانند.",
+                color = Xo.Dim, fontSize = 12.sp
+            )
         }
+    }
+    if (share) {
+        val text = if (r.sub.isNotBlank()) r.sub else r.configs.joinToString("\n") { it.raw }
+        if (text.isBlank()) { share = false; vm.toast("این ریبون کانفیگی ندارد") }
+        else ShareDialog(vm, r.name, text) { share = false }
+    }
+    cfgMenu?.let { c ->
+        ShareDialog(vm, c.name, c.raw, onDelete = { cfgMenu = null; delCfg = c }) { cfgMenu = null }
     }
     if (addCfg) AddConfigDialog(vm, r.id, vpn) { addCfg = false }
     if (del) XoDialog("حذف «${r.name}»؟", { del = false }, "حذف", { vm.store.deleteRibbon(r.id); del = false }, danger = true) {
@@ -408,6 +448,11 @@ fun AddRibbonDialog(vm: Vm, close: () -> Unit) {
         Field(name, { name = it }, "نام (اختیاری)", hint)
         Gap(10)
         Field(sub, { sub = it }, "لینک ساب (اختیاری)", "https://…/sub/…", ltr = true)
+        if (sub.trim().startsWith("http://", ignoreCase = true)) {
+            Gap(6)
+            // 0.2.0 (Android 0.4.9, issue #1 finding 6)
+            Text("این ساب بدون رمزنگاری (http) است: هر کسی سر راه (اپراتور، وای‌فای، مودم) می‌تواند همه‌ی کانفیگ‌ها و رمزهایش را ببیند. اگر پنل HTTPS دارد، از لینک https استفاده کنید.", color = Xo.Bad, fontSize = 12.sp)
+        }
         Gap(6)
         Text("بدون لینک، یک ریبون خالی برای کانفیگ‌های دستی ساخته می‌شود.", color = Xo.Dim, fontSize = 12.sp)
         Gap(4)
@@ -589,6 +634,31 @@ fun MiniBar(title: String, on: Boolean, busy: Boolean, ms: Int?, onPing: () -> U
                     drawLine(c, androidx.compose.ui.geometry.Offset(size.width / 2, 0f), androidx.compose.ui.geometry.Offset(size.width / 2, size.height * 0.45f), w, androidx.compose.ui.graphics.StrokeCap.Round)
                 }
             }
+        }
+    }
+}
+
+/**
+ * 0.2.1: a config link or a sub link to pass on: a QR code (when it is short
+ * enough to scan), copy; [onDelete] adds a delete button
+ * (the long press on a config used to go straight to delete).
+ */
+@Composable
+fun ShareDialog(vm: Vm, title: String, text: String, onDelete: (() -> Unit)? = null, close: () -> Unit) {
+    XoDialog(title, close, "کپی", {
+        copyText(text)
+        vm.toast("کپی شد"); close()
+    }, dismiss = "بستن") {
+        if (text.length <= Qr.MAX) QrImage(text, Modifier.fillMaxWidth())
+        else Text("برای QR خیلی بلند است؛ کپی کنید.", color = Xo.Soft, fontSize = 12.sp)
+        Gap(8)
+        Text(
+            text.take(400) + if (text.length > 400) " …" else "", color = Xo.Dim, fontSize = 11.sp, maxLines = 4,
+            style = androidx.compose.ui.text.TextStyle(textDirection = androidx.compose.ui.text.style.TextDirection.Ltr)
+        )
+        Gap(10)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (onDelete != null) SmallBtn("حذف", Xo.Bad) { onDelete() }
         }
     }
 }

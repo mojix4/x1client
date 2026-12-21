@@ -57,6 +57,8 @@ data class VpnRequest(
     val learnIr: Boolean = false,
     /** the learned Iranian sites to give the Iranian resolver (LearnedIr.forConfig) */
     val learned: List<String> = emptyList(),
+    /** 0.2.8: split tunnel by program */
+    val split: app.xo.data.Split = app.xo.data.Split(),
 )
 
 /**
@@ -153,7 +155,7 @@ object XrayWin {
         !running || cur == null -> Mode.FRESH
         apiPort > 0 && cur.iranDirect == next.iranDirect && cur.blockQuic == next.blockQuic &&
             cur.killSwitch == next.killSwitch && cur.allowLan == next.allowLan &&
-            cur.alwaysVpn == next.alwaysVpn && cur.alwaysDirect == next.alwaysDirect && cur.learnIr == next.learnIr &&
+            cur.alwaysVpn == next.alwaysVpn && cur.alwaysDirect == next.alwaysDirect && cur.learnIr == next.learnIr && cur.split == next.split &&
             nameCovered(cur, next) -> Mode.IN_PLACE
         else -> Mode.RESTART
     }
@@ -234,7 +236,7 @@ object XrayWin {
         fun opts(port: Int, api: Int) = XrayConfig.Options(iranDirect = req.iranDirect, socksPort = port, geo = geo, wfp = wfp,
             killSwitch = req.killSwitch, blockQuic = req.blockQuic, apiPort = api, outIface = choice?.alias.orEmpty(),
             overrides = ov, localDns = localDns, learned = if (geo) req.learned else emptyList(),
-            accessLog = if (geo) log?.absolutePath else null, serverNames = req.serverNames)
+            accessLog = if (geo) log?.absolutePath else null, serverNames = req.serverNames, split = req.split)
         var port = freePort(); var api = freePort()
         var err = launch(XrayConfig.full(out, opts(port, api)), port, my)
         if (err != null && wfp && XrayConfig.isWfpError(err)) {
@@ -563,6 +565,75 @@ object XrayWin {
 
     // ---------------------------------------------------------------- delay
 
+    /** 0.2.1: X1's VPN or WireGuard is up (or the kill switch holds): this PC's own traffic goes into a tunnel. */
+    fun tunnelUp(): Boolean {
+        val s = status.value
+        return s.on || s.starting || s.blocked || WgWin.status.value.upId.isNotEmpty()
+    }
+
+    /** 0.2.1: the real adapter to the internet (X1's TUN and the WireGuard adapter, both named X1, left out). */
+    fun directIface(): NetRoutes.Choice? {
+        if (!tunnelUp()) return foreignDirect()
+        val snap = try { NetRoutes.snapshot() } catch (_: Exception) { null } ?: return null
+        return NetRoutes.choose(snap, current = session?.outIface ?: status.value.outIface)
+    }
+
+    @Volatile private var snapAt = 0L
+    @Volatile private var snapLast: NetRoutes.Snapshot? = null
+
+    /** The route table, read at most every 15 s (PowerShell is slow and pings come in bursts). */
+    private fun snapCached(): NetRoutes.Snapshot? {
+        val now = System.currentTimeMillis()
+        if (now - snapAt > 15_000) { snapLast = try { NetRoutes.snapshot() } catch (_: Exception) { null }; snapAt = now }
+        return snapLast
+    }
+
+    /**
+     * 0.2.7: another program's tunnel (v2rayN TUN, another VPN) carries this
+     * PC's traffic: the real adapter to bind pings to, so they measure this
+     * PC's own way to a server and not that tunnel. Null otherwise.
+     */
+    fun foreignDirect(): NetRoutes.Choice? {
+        if (!Paths.isWindows) return null
+        val snap = snapCached() ?: return null
+        if (NetRoutes.foreignTunnel(snap) == null) return null
+        return NetRoutes.physical(snap)
+    }
+
+    /**
+     * 0.2.1: how X1's own pings leave this PC. No tunnel: the normal way.
+     * WireGuard: bound to the real adapter's address (Windows' strong host
+     * model keeps it on that adapter). X1's VPN: through a throwaway Xray
+     * bound to the real adapter, because the kill switch lets only xray.exe
+     * out past the TUN. [block] gets the proxy (or null) and the source address (or null).
+     * [proxy] (0.5.1): the throwaway Xray under WireGuard too, for what cannot
+     * bind a source address itself (an HTTP fetch of a sub).
+     */
+    fun <T> direct(proxy: Boolean = false, block: (java.net.Proxy?, java.net.InetAddress?) -> T): T {
+        val c = directIface() ?: return block(null, null)
+        val src = c.iface.addrs.firstOrNull { it.matches(Regex("""\d+\.\d+\.\d+\.\d+""")) && !it.startsWith("169.254.") }
+            ?.let { try { java.net.InetAddress.getByName(it) } catch (_: Exception) { null } }
+        val vpn = status.value.let { it.on || it.starting || it.blocked }
+        if ((!vpn && !proxy) || !available()) return block(null, src)
+        val port = freePort()
+        val cfg = File.createTempFile("x1-direct-", ".json", Paths.data)
+        var p: Process? = null
+        try {
+            cfg.writeText(XrayConfig.forDirect(port, c.alias))
+            val pb = ProcessBuilder(exe.absolutePath, "run", "-c", cfg.absolutePath).directory(Paths.bin).redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            pb.environment()["XRAY_LOCATION_ASSET"] = Paths.bin.absolutePath
+            p = pb.start()
+            val until = System.currentTimeMillis() + 6000
+            while (System.currentTimeMillis() < until && p.isAlive && !portOpen(port)) Thread.sleep(50)
+            return block(if (p.isAlive && portOpen(port)) java.net.Proxy(java.net.Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port)) else null, src)
+        } finally {
+            p?.destroyForcibly()
+            p?.waitFor(2, TimeUnit.SECONDS)
+            cfg.delete()
+        }
+    }
+
     /** Live ping while connected: generate_204 through Xray's SOCKS port (ms), or -1. */
     fun measure(): Int {
         val s = status.value
@@ -582,7 +653,8 @@ object XrayWin {
         val cfg = File.createTempFile("x1-delay-", ".json", Paths.data)
         var p: Process? = null
         return try {
-            cfg.writeText(XrayConfig.forDelay(outbound, port))
+            // 0.2.1: while a tunnel is up, the test goes straight out of the real adapter, not through the tunnel
+            cfg.writeText(XrayConfig.forDelay(outbound, port, directIface()?.alias.orEmpty()))
             val pb = ProcessBuilder(exe.absolutePath, "run", "-c", cfg.absolutePath).directory(Paths.bin).redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD)
             pb.environment()["XRAY_LOCATION_ASSET"] = Paths.bin.absolutePath

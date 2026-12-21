@@ -7,7 +7,7 @@ plugins {
 }
 
 // CI passes -Px1.version=<tag without "win-v">; MSI versions must be numeric (x.y.z)
-val x1Version = (findProperty("x1.version") as String?)?.takeIf { it.matches(Regex("""\d+\.\d+\.\d+""")) } ?: "0.1.6"
+val x1Version = (findProperty("x1.version") as String?)?.takeIf { it.matches(Regex("""\d+\.\d+\.\d+""")) } ?: "0.2.8"
 group = "app.xo"
 version = x1Version
 
@@ -36,6 +36,8 @@ dependencies {
     implementation("org.jetbrains.compose.material:material-icons-core:1.7.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.9.0")
     implementation("org.json:json:20240303")
+    // 0.5.0 / Windows 0.2.1: QR codes for sharing configs and subs
+    implementation("com.google.zxing:core:3.5.3")
     testImplementation("junit:junit:4.13.2")
 }
 

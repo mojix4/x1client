@@ -32,7 +32,7 @@ data class DnsStatus(
 
 /**
  * The DNS tab on Windows. Same flow as the Android app's DnsVpnService:
- * activate this network at the entry (GET http://<entry>/xo-act/<key>),
+ * activate this network at the entry (signed /xo-act2/, or the classic /xo-act/<key>),
  * then make the entry the system's DNS, re-activating on a schedule (before
  * XO-Unblock-Hours runs out) and whenever the network changes. Instead of a
  * DNS-only VPN, Windows itself is told to use the entry: the IPv4 DNS of the
@@ -50,20 +50,61 @@ object DnsMode {
     @Volatile private var hours = 24
     @Volatile private var forceTcp = false
 
-    /** GET http://<entry>/xo-act/<key>. Returns null on success, else a reason. */
-    fun activate(ip: String, key: String): String? = try {
-        val c = URL("http://$ip/xo-act/$key").openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection
+    /**
+     * 0.2.0 (Android 0.4.9): entries known to take signed activation (XRay One
+     * >= 0.28.5). Once one has, the plain key is never sent to it again, so
+     * nobody on the path can force the old form.
+     */
+    private val actPrefs: Prefs by lazy { Prefs(File(Paths.data, "activation.properties")) }
+
+    private class ActReply(val code: Int, val v2: Boolean, val time: Long?)
+
+    private fun get(url: String): ActReply {
+        val c = URL(url).openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection
         c.connectTimeout = 6000; c.readTimeout = 8000
         c.instanceFollowRedirects = false
-        val code = c.responseCode
-        c.disconnect()
-        when (code) {
-            200 -> null
-            404 -> "ورودی این کلید را نمی‌شناسد (ساب غیرفعال است یا تحریم‌شکن روی این سرور خاموش است)"
-            else -> "پاسخ نامعمول ورودی: $code"
+        try {
+            val code = c.responseCode
+            return ActReply(code, c.getHeaderField("XO-Act") == "2", c.getHeaderField("XO-Time")?.toLongOrNull())
+        } finally {
+            c.disconnect()
         }
-    } catch (e: Exception) {
-        "به ورودی نرسیدیم (پورت ۸۰): ${e.javaClass.simpleName}"
+    }
+
+    private fun answer(code: Int): String? = when (code) {
+        200 -> null
+        404 -> "ورودی این کلید را نمی‌شناسد (ساب غیرفعال است یا تحریم‌شکن روی این سرور خاموش است)"
+        else -> "پاسخ نامعمول ورودی: $code"
+    }
+
+    /**
+     * 0.2.0 (Android 0.4.9, issue #1 finding 2): signed, one-time activation
+     * first (GET http://<entry>/xo-act2/<id>/<ts>/<sig>, the key never crosses
+     * the network); the classic /xo-act/<key> only for an entry that has
+     * never answered the signed form. Returns null on success, else a reason.
+     */
+    fun activate(ip: String, key: String): String? {
+        val signed = actPrefs.getBoolean("v2:$ip", false)
+        try {
+            var r = get("http://$ip" + app.xo.dns.ActSign.path(key, System.currentTimeMillis() / 1000))
+            if (r.v2 && r.code == 403 && r.time != null) {
+                // this computer's clock is off: sign with the entry's own time
+                r = get("http://$ip" + app.xo.dns.ActSign.path(key, r.time))
+            }
+            if (r.v2) {
+                if (!signed) actPrefs.putBoolean("v2:$ip", true)
+                return if (r.code == 403) "ورودی امضای فعال‌سازی را نپذیرفت (${r.code})" else answer(r.code)
+            }
+        } catch (e: Exception) {
+            if (signed) return "به ورودی نرسیدیم (پورت ۸۰): ${e.javaClass.simpleName}"
+        }
+        if (signed) return "ورودی قبلاً فعال‌سازی امضاشده داشت و الان ندارد؛ کلید ساده فرستاده نشد (ممکن است کسی سر راه دستکاری کند)"
+        // an older XRay One: the classic link
+        return try {
+            answer(get("http://$ip/xo-act/$key").code)
+        } catch (e: Exception) {
+            "به ورودی نرسیدیم (پورت ۸۰): ${e.javaClass.simpleName}"
+        }
     }
 
     /**

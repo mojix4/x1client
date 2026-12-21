@@ -126,6 +126,19 @@ object NetRoutes {
         return Choice(pick.i, pick.r, why)
     }
 
+    /** A route with no gateway (on-link): what a TUN or another VPN adapter has. */
+    fun onLink(r: Route) = r.nextHop.isBlank() || r.nextHop == "0.0.0.0"
+
+    /**
+     * 0.2.7: another program's tunnel (v2rayN's TUN, any VPN) is the way to
+     * the internet now: the chosen route has no gateway and is not X1's own.
+     * Null when the way out is a real adapter (or X1's own TUN).
+     */
+    fun foreignTunnel(s: Snapshot): Choice? = choose(s)?.takeIf { !isOurTun(it.iface) && onLink(it.route) }
+
+    /** 0.2.7: the best adapter with a gateway route to the internet (Wi-Fi, Ethernet), ignoring on-link tunnels. */
+    fun physical(s: Snapshot, current: String = ""): Choice? = choose(s.copy(routes = s.routes.filter { !onLink(it) }), current)
+
     /** Adapters other than X1's TUN that route only half the address space (0.0.0.0/1, 128.0.0.0/1): for the report. */
     fun splitRouteAdapters(s: Snapshot): List<String> = s.ifaces.values.filter { !isOurTun(it) }.mapNotNull { i ->
         val halves = s.routes.filter { it.ifIndex == i.index && it.bits == 1 }.map { it.prefix }

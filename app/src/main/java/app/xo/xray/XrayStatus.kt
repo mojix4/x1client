@@ -12,6 +12,8 @@ data class XrayStatus(
     val socksPort: Int = 0,
     val iranDirect: Boolean = true,
     val note: String = "",
+    /** 0.4.9: Android's "Block connections without VPN" is on for X1 (known only while a session is up). */
+    val lockdown: Boolean = false,
 ) {
     val active: Boolean get() = on || starting
 
@@ -19,6 +21,7 @@ data class XrayStatus(
     fun toJson(): String = JSONObject()
         .put("on", on).put("starting", starting).put("cfgId", cfgId).put("cfgName", cfgName)
         .put("server", server).put("socksPort", socksPort).put("iranDirect", iranDirect).put("note", note)
+        .put("lockdown", lockdown)
         .toString()
 
     companion object {
@@ -28,6 +31,7 @@ data class XrayStatus(
             XrayStatus(
                 j.optBoolean("on"), j.optBoolean("starting"), j.optString("cfgId"), j.optString("cfgName"),
                 j.optString("server"), j.optInt("socksPort"), j.optBoolean("iranDirect", true), j.optString("note"),
+                j.optBoolean("lockdown"),
             )
         } catch (_: Exception) {
             XrayStatus()
@@ -39,7 +43,7 @@ data class XrayStatus(
          * that was up or starting is shown off with a short note; anything else stays as it was.
          */
         fun afterProcessDeath(cur: XrayStatus): XrayStatus =
-            if (cur.active) XrayStatus(iranDirect = cur.iranDirect, note = PROCESS_DIED) else cur
+            if (cur.active) XrayStatus(iranDirect = cur.iranDirect, note = PROCESS_DIED, lockdown = cur.lockdown) else cur
 
         const val PROCESS_DIED = "VPN ناگهان قطع شد (موتور Xray بسته شد). دوباره وصل شوید."
     }

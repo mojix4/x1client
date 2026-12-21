@@ -13,8 +13,8 @@ android {
         applicationId = "app.xo.client"
         minSdk = 24
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.4.6"
+        versionCode = 23
+        versionName = "0.5.7"
         // phones only: the Xray and WireGuard native libraries are ~35 MB per ABI
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
@@ -65,6 +65,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.wireguard.android:tunnel:1.0.20230706")
+    // 0.5.0 / Windows 0.2.1: QR codes for sharing configs and subs
+    implementation("com.google.zxing:core:3.5.3")
     // Xray-core for the VPN tab: 2dust/AndroidLibXrayLite v26.12.2 (libv2ray.aar, ~62 MB, not in git).
     // Fetch it with: bash scripts/get-libv2ray.sh  (CI does the same before building)
     implementation(files("libs/libv2ray.aar"))

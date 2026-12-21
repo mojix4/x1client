@@ -1,0 +1,8 @@
+# Windows binaries bundled with X1, pinned by sha256. fetch-bins.ps1 (CI) and fetch-bins.sh (local) read this.
+# Xray-core v26.11.9 = the same core as the Android app (AndroidLibXrayLite v26.12.2 builds xray-core 676eaf66f8f0 = v26.11.9).
+# Its Windows zip also carries wintun.dll and geoip.dat/geosite.dat (with geoip:ir and geosite:category-ir).
+XRAY_VERSION=v26.11.9
+XRAY_ZIP_SHA256=1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d
+# WireGuard for Windows (official signed MSI): wireguard.exe (tunnel service, WireGuardNT built in) and wg.exe.
+WIREGUARD_VERSION=1.1.1
+WIREGUARD_MSI_SHA256=7bfed60ad61b785c914b38b61555a975488e1d3ec472dbfb2fcdf498fca75242
