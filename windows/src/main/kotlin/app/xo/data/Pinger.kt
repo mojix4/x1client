@@ -54,15 +54,29 @@ object Pinger {
         return Target(c.id, c.host, c.port, if (tls) Mode.TLS else Mode.PLAIN, sni.ifBlank { c.host })
     }
 
+    /**
+     * 0.2.1: how pings leave this PC (set by the app): while a tunnel is up,
+     * straight out of the real adapter, so the number is this computer's own
+     * way to the server and not the tunnel's. Gets a block with the proxy and
+     * source address to use (both null: the normal way).
+     */
+    @Volatile var direct: ((block: (java.net.Proxy?, InetAddress?) -> Int) -> Int)? = null
+
     suspend fun one(t: Target): Int = withContext(Dispatchers.IO) {
-        when (t.mode) {
-            Mode.UDP -> icmp(t.host)
-            else -> {
-                val ip = try { InetAddress.getByName(t.host) } catch (_: Exception) { return@withContext FAIL }
+        val d = direct
+        if (d != null) try { d { proxy, src -> oneVia(t, proxy, src) } } catch (_: Exception) { FAIL }
+        else oneVia(t, null, null)
+    }
+
+    private fun oneVia(t: Target, proxy: java.net.Proxy?, src: InetAddress?): Int = when (t.mode) {
+        Mode.UDP -> quic(t.host, t.port, src).takeIf { it >= 0 } ?: icmp(t.host, src)
+        else -> {
+            val ip = try { InetAddress.getByName(t.host) } catch (_: Exception) { null }
+            if (ip == null) FAIL else {
                 // best of two, so a slow first handshake does not decide it
-                val a = probe(ip, t)
-                val b = if (a >= 0) probe(ip, t) else FAIL
-                listOf(a, b).filter { it >= 0 }.minOrNull() ?: icmp(ip.hostAddress ?: t.host)
+                val a = probe(ip, t, proxy, src)
+                val b = if (a >= 0) probe(ip, t, proxy, src) else FAIL
+                listOf(a, b).filter { it >= 0 }.minOrNull() ?: icmp(ip.hostAddress ?: t.host, src)
             }
         }
     }
@@ -73,9 +87,10 @@ object Pinger {
         items.map { t -> async { gate.withPermit { each(t.id, one(t)) } } }.awaitAll()
     }
 
-    private fun probe(ip: InetAddress, t: Target): Int = try {
-        Socket().use { s ->
+    private fun probe(ip: InetAddress, t: Target, proxy: java.net.Proxy? = null, src: InetAddress? = null): Int = try {
+        Socket(proxy ?: java.net.Proxy.NO_PROXY).use { s ->
             s.soTimeout = 4000
+            if (proxy == null && src != null) s.bind(InetSocketAddress(src, 0))
             s.connect(InetSocketAddress(ip, t.port), 4000)
             s.tcpNoDelay = true
             // timed from the hello, not the connect: a middlebox can answer the TCP
@@ -91,18 +106,51 @@ object Pinger {
         FAIL
     }
 
+
+    /**
+     * UDP configs (Hysteria2/TUIC are QUIC): a QUIC long-header packet with a
+     * grease version makes any QUIC server answer with Version Negotiation
+     * (RFC 9000), so this times the real UDP port. ICMP alone is not enough:
+     * many networks drop echo requests, which left working Hysteria2 configs
+     * showing no ping. -1 = no answer.
+     */
+    fun quic(host: String, port: Int, src: InetAddress? = null): Int = try {
+        val ip = InetAddress.getByName(host)
+        java.net.DatagramSocket(null).use { s ->
+            if (src != null) s.bind(InetSocketAddress(src, 0)) else s.bind(null)
+            s.soTimeout = 3000
+            val dcid = ByteArray(8).also { rnd.nextBytes(it) }
+            val pkt = java.io.ByteArrayOutputStream()
+            pkt.write(0xc0) // long header, Initial
+            pkt.write(byteArrayOf(0x1a, 0x2a, 0x3a, 0x4a)) // grease version -> Version Negotiation
+            pkt.write(dcid.size); pkt.write(dcid)
+            pkt.write(0) // no source connection id
+            val data = pkt.toByteArray()
+            val t0 = System.nanoTime()
+            s.send(java.net.DatagramPacket(data, data.size, ip, port))
+            val buf = ByteArray(2048)
+            val resp = java.net.DatagramPacket(buf, buf.size)
+            s.receive(resp)
+            if (resp.length > 0) ((System.nanoTime() - t0) / 1_000_000).toInt().coerceAtLeast(1) else FAIL
+        }
+    } catch (_: Exception) {
+        FAIL
+    }
+
     /**
      * ICMP echo, best of three. On Windows the JDK's isReachable sends a real
      * ICMP echo (IcmpSendEcho, no admin needed), whatever the system language;
      * elsewhere (only for development) the ping command is used.
      */
-    fun icmp(host: String): Int = try {
+    fun icmp(host: String, src: InetAddress? = null): Int = try {
         if (IS_WINDOWS) {
             val ip = InetAddress.getByName(host)
+            // 0.2.1: from the real adapter while a tunnel is up (the kill switch then refuses it: no answer, never a fake one)
+            val nif = src?.let { try { java.net.NetworkInterface.getByInetAddress(it) } catch (_: Exception) { null } }
             var best = FAIL
             repeat(3) {
                 val t0 = System.nanoTime()
-                if (ip.isReachable(2000)) {
+                if (if (nif != null) ip.isReachable(nif, 0, 2000) else ip.isReachable(2000)) {
                     val ms = ((System.nanoTime() - t0) / 1_000_000).toInt().coerceAtLeast(1)
                     if (best < 0 || ms < best) best = ms
                 }
@@ -183,9 +231,10 @@ object Geo {
     suspend fun lookup(ip: String = "", proxy: java.net.Proxy? = null): Place? = withContext(Dispatchers.IO) {
         if (ip.isNotEmpty()) cache[ip]?.let { return@withContext it }
         // own address: the IPv4 one (the server picks IPv6 for a dual-stack site when it has it).
-        // ip-api.com and api.ipify.org answer only over IPv4; ipwho.is also has IPv6.
-        val p = if (ip.isEmpty()) ipapi("", proxy) ?: ipv4(proxy)?.let { v4 -> ipwho(v4, proxy) ?: Place(v4, "", "") } ?: ipwho("", proxy)
-            else ipwho(ip, proxy) ?: ipapi(ip, proxy)
+        // api.ipify.org answers only over IPv4; ipwho.is also has IPv6.
+        // 0.2.0 (Android 0.4.9, issue #1 finding 7): HTTPS only; the plain-HTTP ip-api.com lookup is gone.
+        val p = if (ip.isEmpty()) ipv4(proxy)?.let { v4 -> ipwho(v4, proxy) ?: Place(v4, "", "") } ?: ipwho("", proxy)
+            else ipwho(ip, proxy)
         if (p != null && ip.isNotEmpty()) cache[ip] = p
         p
     }
@@ -214,12 +263,5 @@ object Geo {
         if (!j.optBoolean("success", false)) return null
         val cc = j.optString("country_code")
         return Place(j.optString("ip"), cc, fa(cc, j.optString("country")))
-    }
-
-    private fun ipapi(ip: String, proxy: java.net.Proxy?): Place? {
-        val j = get("http://ip-api.com/json/$ip?fields=status,query,country,countryCode", proxy) ?: return null
-        if (j.optString("status") != "success") return null
-        val cc = j.optString("countryCode")
-        return Place(j.optString("query"), cc, fa(cc, j.optString("country")))
     }
 }
