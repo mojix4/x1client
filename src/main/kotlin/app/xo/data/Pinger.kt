@@ -56,7 +56,7 @@ object Pinger {
 
     suspend fun one(t: Target): Int = withContext(Dispatchers.IO) {
         when (t.mode) {
-            Mode.UDP -> icmp(t.host)
+            Mode.UDP -> quic(t.host, t.port).takeIf { it >= 0 } ?: icmp(t.host)
             else -> {
                 val ip = try { InetAddress.getByName(t.host) } catch (_: Exception) { return@withContext FAIL }
                 // best of two, so a slow first handshake does not decide it
@@ -86,6 +86,37 @@ object Pinger {
             s.getOutputStream().apply { write(hello); flush() }
             s.getInputStream().read() // first byte back, or -1 when the server hangs up
             ((System.nanoTime() - t0) / 1_000_000).toInt().coerceAtLeast(1)
+        }
+    } catch (_: Exception) {
+        FAIL
+    }
+
+
+    /**
+     * UDP configs (Hysteria2/TUIC are QUIC): a QUIC long-header packet with a
+     * grease version makes any QUIC server answer with Version Negotiation
+     * (RFC 9000), so this times the real UDP port. ICMP alone is not enough:
+     * many networks drop echo requests, which left working Hysteria2 configs
+     * showing no ping. -1 = no answer.
+     */
+    fun quic(host: String, port: Int): Int = try {
+        val ip = InetAddress.getByName(host)
+        java.net.DatagramSocket(null).use { s ->
+            s.bind(null)
+            s.soTimeout = 3000
+            val dcid = ByteArray(8).also { rnd.nextBytes(it) }
+            val pkt = java.io.ByteArrayOutputStream()
+            pkt.write(0xc0) // long header, Initial
+            pkt.write(byteArrayOf(0x1a, 0x2a, 0x3a, 0x4a)) // grease version -> Version Negotiation
+            pkt.write(dcid.size); pkt.write(dcid)
+            pkt.write(0) // no source connection id
+            val data = pkt.toByteArray()
+            val t0 = System.nanoTime()
+            s.send(java.net.DatagramPacket(data, data.size, ip, port))
+            val buf = ByteArray(2048)
+            val resp = java.net.DatagramPacket(buf, buf.size)
+            s.receive(resp)
+            if (resp.length > 0) ((System.nanoTime() - t0) / 1_000_000).toInt().coerceAtLeast(1) else FAIL
         }
     } catch (_: Exception) {
         FAIL
