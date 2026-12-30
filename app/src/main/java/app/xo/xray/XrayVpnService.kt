@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkRequest
 import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
@@ -154,6 +156,33 @@ class XrayVpnService : VpnService() {
     }
 
     private var tun: ParcelFileDescriptor? = null
+
+    /**
+     * Follows the phone's real network (Wi-Fi <-> mobile data, a new cell):
+     * the VPN is told which network it runs over, as v2rayNG does, so Android
+     * keeps the VPN usable and its "internet" state right after a switch.
+     */
+    private var netCb: ConnectivityManager.NetworkCallback? = null
+
+    private fun watchNetwork() {
+        if (netCb != null || Build.VERSION.SDK_INT < 28) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) { try { setUnderlyingNetworks(arrayOf(network)) } catch (_: Throwable) {} }
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) { try { setUnderlyingNetworks(arrayOf(network)) } catch (_: Throwable) {} }
+            override fun onLost(network: Network) { try { setUnderlyingNetworks(null) } catch (_: Throwable) {} }
+        }
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+        try { cm.requestNetwork(req, cb); netCb = cb } catch (_: Throwable) {}
+    }
+
+    private fun unwatchNetwork() {
+        val cb = netCb ?: return
+        netCb = null
+        try { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) } catch (_: Throwable) {}
+    }
     private var scope: CoroutineScope? = null
 
     private val callback = object : CoreCallbackHandler {
@@ -269,6 +298,7 @@ class XrayVpnService : VpnService() {
                 val shown = if (v6) note else listOf(note, NO_V6).filter { it.isNotEmpty() }.joinToString("\n")
                 val lock = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && try { isLockdownEnabled } catch (_: Throwable) { false }
                 set(status.value.copy(on = true, starting = false, socksPort = port, note = shown, lockdown = lock))
+                watchNetwork()
                 if (log != null && irSet != null && note.isEmpty()) {
                     val lc = LearnedIr.Ctx(XrayConfig.REMOTE_DNS.toSet(), localDns.toSet(), irSet, ov)
                     learner = { drain(log, lc) }
@@ -360,6 +390,7 @@ class XrayVpnService : VpnService() {
     }
 
     private fun shutdown() {
+        unwatchNetwork()
         scope?.cancel(); scope = null
         stopCore()
         stopForegroundCompat()

@@ -68,6 +68,8 @@ abstract class Vm {
     val pings = mutableStateMapOf<String, Int>()
     /** id -> tab whose ping is in [pings] (0 DNS, 1 VPN): the two tabs measure different things. */
     val pingTab = HashMap<String, Int>()
+    /** Real delay only (no server-ping fallback): what the auto-ping decides on. */
+    val realPings = HashMap<String, Int>()
     private var snack: SnackbarHostState? = null
 
     abstract fun launch(block: suspend CoroutineScope.() -> Unit)
@@ -270,6 +272,7 @@ abstract class Vm {
     /** The VPN tab's ping of one config (real delay; a link Xray cannot run gets the plain server ping). */
     suspend fun pingVpn(c: Cfg): Int {
         val ms = realDelay(c)
+        realPings[c.id] = if (ms == Int.MIN_VALUE) Pinger.FAIL else ms
         // Real-delay measurement can fail for XHTTP/Hysteria2 even when the
         // config connects; fall back to the server-reply ping instead of
         // showing no ping for a working config.
@@ -283,7 +286,7 @@ abstract class Vm {
      * short counts as no answer, so the list never stays frozen.
      */
     suspend fun pingRibbonVpnNow(r: Ribbon) = coroutineScope {
-        r.configs.forEach { pings[it.id] = TESTING; pingTab[it.id] = 1 }
+        r.configs.forEach { pings[it.id] = TESTING; pingTab[it.id] = 1; realPings.remove(it.id) }
         r.configs.map { c ->
             async {
                 try {
@@ -329,8 +332,11 @@ abstract class Vm {
         val cur = xs.cfgId
         val curIp = exitIps[cur] ?: (if (now.socksPort > 0) Geo.viaSocks(now.socksPort)?.ip else null)?.also { rememberExit(cur, it) }
         val all = r.configs.filter { app.xo.xray.XrayConfig.problem(it.raw) == null }
-            .map { AutoSwitch.Cand(it.id, pings[it.id] ?: Pinger.FAIL, exitIps[it.id]) }
-        val curMs = pings[cur]
+            // a plain server ping says the server answers, not that the config works: decide on real delay only
+            .map { AutoSwitch.Cand(it.id, realPings[it.id] ?: Pinger.FAIL, exitIps[it.id]) }
+        val curMs = realPings[cur]
+        // the current config answered the server ping but not the real test: one failed test is not worth a cut
+        if (curMs == null || curMs < 0) { if ((pings[cur] ?: Pinger.FAIL) >= 0) return }
         for (cand in AutoSwitch.candidates(all, cur, curIp, autoAnyIp).take(3)) {
             if (!AutoSwitch.better(curMs, cand.ms)) break
             val c = store.cfg(cand.id)?.second ?: continue
